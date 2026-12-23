@@ -11,10 +11,12 @@ use super::error::{Error, Result};
 use super::git::{Revision, RevisionKind};
 use super::registries::Registry;
 
-static RE_HTTPS_REPO: LazyLock<regex::Regex> =
-    LazyLock::new(|| regex::Regex::new(r"https?://(?:[^/@]+@)?([^/]+)/([^/]+)/([^/#?]+)").unwrap());
-static RE_SSH_REPO: LazyLock<regex::Regex> =
-    LazyLock::new(|| regex::Regex::new(r"git@([^:]+):([^/]+)/([^/#?]+)").unwrap());
+static RE_URL_REPO: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"^(?:https?|ssh|git)://(?:[^/@]+@)?([^/]+)/([^/]+)/([^/#?]+)").unwrap()
+});
+/// The scp-like form, `user@host:owner/repo`.
+static RE_SCP_REPO: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r"^[^/@:]+@([^/:]+):([^/]+)/([^/#?]+)").unwrap());
 
 const OPENSRC_DIR: &str = ".opensrc";
 const REPOS_DIR: &str = "repos";
@@ -142,9 +144,9 @@ pub fn checkout_path(display_name: &str, revision: &Revision) -> Result<String> 
 
 /// Extract host/owner/repo from a git URL.
 pub fn parse_repo_url(url: &str) -> Option<(String, String, String)> {
-    let caps = RE_HTTPS_REPO
+    let caps = RE_URL_REPO
         .captures(url)
-        .or_else(|| RE_SSH_REPO.captures(url))?;
+        .or_else(|| RE_SCP_REPO.captures(url))?;
     let repo = caps[3].trim_end_matches(".git").to_string();
     Some((caps[1].to_string(), caps[2].to_string(), repo))
 }
@@ -415,6 +417,8 @@ mod tests {
             "https://github.com/colinhacks/zod",
             "https://user@github.com/colinhacks/zod.git#main",
             "git@github.com:colinhacks/zod.git",
+            "org-123@github.com:colinhacks/zod.git",
+            "ssh://git@github.com/colinhacks/zod.git",
         ] {
             assert_eq!(parse_repo_url(url), expected, "{url}");
         }

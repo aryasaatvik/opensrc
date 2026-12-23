@@ -52,6 +52,15 @@ Options:
 - `--cwd <path>` — working directory for lockfile version resolution
 - `--quiet` / `-q` — suppress progress output
 
+### Your own clones
+
+Before downloading anything, `opensrc` looks for a clone in `~/Developer` (and one folder deeper) whose `origin` is the repository you asked for.
+
+- With no ref, or the branch it is on, your clone is used as it is. A note on stderr says which branch and commit that is, and whether it has local changes.
+- For a package version, tag or commit, your clone is used only if it is at exactly that commit and unmodified. Otherwise a separate clone goes into the cache.
+
+Your clones are only read. `opensrc` never updates, records or removes them. Set `OPENSRC_LOCAL_DIR` to look somewhere else, or to an empty value to turn this off.
+
 ### List cached sources
 
 ```bash

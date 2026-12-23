@@ -1,12 +1,14 @@
-use crate::core::cache::Cache;
 use crate::core::error::Result;
-use crate::core::fetcher::ensure_cached;
+use crate::core::fetcher::Fetcher;
 
 pub fn run(specs: &[String], cwd: Option<&str>, verbose: bool) -> Result<()> {
     let cwd = cwd.unwrap_or(".");
-    let cache = Cache::open()?;
+    let fetcher = Fetcher::open(verbose)?;
     for spec in specs {
-        let outcome = ensure_cached(&cache, spec, cwd, verbose)?;
+        let outcome = fetcher.ensure(spec, cwd)?;
+        if let Some(note) = &outcome.note {
+            eprintln!("Note: {note}");
+        }
         println!("{}", outcome.path.display());
     }
     Ok(())

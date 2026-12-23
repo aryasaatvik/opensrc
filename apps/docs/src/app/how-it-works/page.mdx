@@ -33,6 +33,12 @@ opensrc looks for the source of a release in this order:
 
 If neither exists, the command fails. It never falls back to the default branch. `owner/repo@ref` works the same way for branches, tags and full commit hashes.
 
+## Your Own Clones
+
+Before cloning, opensrc looks in `~/Developer`, and one folder deeper, for a clone whose `origin` is the same repository. It uses that clone when you ask for no particular ref, or for the branch it is on. For a package version, tag or commit, the clone must be unmodified and at exactly that commit.
+
+These clones are only read. `OPENSRC_LOCAL_DIR` changes the directory, and an empty value turns the lookup off.
+
 ## Version Detection
 
 For npm packages, opensrc tries to detect the version you're actually using in your project. It checks (in order):

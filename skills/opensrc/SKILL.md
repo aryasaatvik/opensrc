@@ -50,6 +50,12 @@ For PyPI and crates.io, explicit versions or latest are used. For repos, use `@r
 
 The source is always the version you asked for. If it can't be found, the command fails and says why. Pass the right ref yourself (`opensrc path owner/repo@<ref>`) if you know it.
 
+## Clones Already on This Machine
+
+If `~/Developer` holds a clone of the repository, `opensrc path` prints that instead of downloading a copy, and a note on stderr gives its branch, commit and date. Read the note: the clone can be old or have local changes. For upstream's current state, compare with `git -C <path> fetch`, or ask for an exact version.
+
+These clones belong to the user. Read them, but don't edit, switch branches or clean up there.
+
 ## Using Git
 
 Clones are shallow but keep their Git data. `opensrc path` can print a directory inside the repo, and Git commands work from there too.
@@ -64,7 +70,7 @@ A cached branch is not updated automatically. For the default branch, `opensrc p
 
 ## Managing the Cache
 
-Source is cached globally at `~/.opensrc/` (override with `OPENSRC_HOME`).
+Source is cached globally at `~/.opensrc/` (override with `OPENSRC_HOME`). Clones in `~/Developer` are looked up there directly and never appear in the cache (override with `OPENSRC_LOCAL_DIR`).
 
 ```bash
 opensrc list                     # show all cached sources

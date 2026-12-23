@@ -60,6 +60,8 @@ fn git_command() -> Command {
         // Background maintenance would keep writing after the command returns.
         .args(["-c", "gc.auto=0", "-c", "maintenance.auto=false"])
         .env("GIT_TERMINAL_PROMPT", "0")
+        // Keeps status from writing to clones that are only being read.
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
@@ -258,6 +260,34 @@ fn checkout_into(url: &str, revision: &Revision, target: &Path) -> Result<()> {
 /// The commit a checkout is currently on.
 pub fn head(checkout: &Path) -> Result<String> {
     Ok(git_in(checkout, &["rev-parse", "HEAD"])?.trim().to_string())
+}
+
+/// The branch a checkout is on, or `None` when it is detached.
+pub fn current_branch(checkout: &Path) -> Option<String> {
+    let branch = git_in(checkout, &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok()?;
+    Some(branch.trim().to_string())
+}
+
+/// The commit a checkout is on and when it was made, for people to read.
+pub fn head_summary(checkout: &Path) -> Result<String> {
+    let summary = git_in(checkout, &["log", "-1", "--format=commit %h from %cs"])?;
+    Ok(summary.trim().to_string())
+}
+
+/// Commits on the current branch that its upstream does not have. `None`
+/// without an upstream.
+pub fn commits_ahead(checkout: &Path) -> Option<usize> {
+    git_in(checkout, &["rev-list", "--count", "@{upstream}..HEAD"])
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// Whether the tracked files are exactly those of the current commit.
+pub fn is_unmodified(checkout: &Path) -> bool {
+    git_in(checkout, &["status", "--porcelain", "--untracked-files=no"])
+        .is_ok_and(|changes| changes.is_empty())
 }
 
 #[cfg(test)]

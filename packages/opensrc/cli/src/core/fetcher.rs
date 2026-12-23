@@ -7,62 +7,46 @@ use crate::core::cache::{
 };
 use crate::core::error::{Error, Result};
 use crate::core::git::{self, Revision, RevisionKind};
-use crate::core::registries::repo::parse_repo_spec;
+use crate::core::local::{self, LocalClones};
+use crate::core::registries::repo::{parse_repo_spec, RepoSpec};
 use crate::core::registries::{
     detect_input_type, parse_package_spec, resolve_package, PackageSpec, Registry, ResolvedPackage,
 };
 use crate::core::version::detect_installed_version;
 
-/// The outcome of ensuring a package or repo is cached locally.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    Fetched,
+    Cached,
+    /// One of the user's own clones, outside the cache.
+    Local,
+}
+
+/// Source that is ready to read.
+#[derive(Debug)]
 pub struct FetchOutcome {
     pub path: PathBuf,
     pub name: String,
     pub version: String,
     pub source_label: String,
-    pub from_cache: bool,
+    pub origin: Origin,
+    /// Something the reader should know about this copy.
+    pub note: Option<String>,
 }
 
-/// Source at an exact revision: already cached, or staged and waiting to be
-/// moved into the cache.
+/// Source at an exact revision.
 struct Checkout {
-    /// Where it is, or will be, relative to the cache root.
-    relative: String,
     /// Where its files are right now.
     path: PathBuf,
+    /// Its place in the cache. `None` for one of the user's own clones.
+    cached: Option<CachedCheckout>,
+}
+
+struct CachedCheckout {
+    /// Relative to the cache root.
+    relative: String,
+    /// Set while the files still have to be moved there.
     staging: Option<Staging>,
-}
-
-fn log(verbose: bool, msg: &str) {
-    if verbose {
-        eprintln!("{msg}");
-    }
-}
-
-fn obtain(
-    cache: &Cache,
-    display: &str,
-    url: &str,
-    revision: &Revision,
-    verbose: bool,
-) -> Result<Checkout> {
-    let relative = checkout_path(display, revision)?;
-    let path = cache.absolute(&relative);
-    if path.exists() {
-        return Ok(Checkout {
-            relative,
-            path,
-            staging: None,
-        });
-    }
-
-    log(verbose, &format!("  → Cloning {revision}..."));
-    let staging = cache.stage()?;
-    git::checkout(url, revision, staging.path())?;
-    Ok(Checkout {
-        relative,
-        path: staging.path().to_path_buf(),
-        staging: Some(staging),
-    })
 }
 
 /// The package's directory inside a checkout, or "" when the registry names
@@ -104,205 +88,299 @@ fn manifest_version(checkout: &Path, package: &ResolvedPackage) -> Option<String
         .map(str::to_string)
 }
 
-/// Obtain the source of exactly this release: the commit the registry
-/// recorded, then a tag that names the release. Anything else is an error.
-fn obtain_release(
-    cache: &Cache,
-    package: &ResolvedPackage,
-    display: &str,
-    url: &str,
+/// Gets source from the user's own clones, the cache or the network.
+pub struct Fetcher {
+    cache: Cache,
+    local: LocalClones,
     verbose: bool,
-) -> Result<Checkout> {
-    if let Some(commit) = &package.commit {
-        match obtain(cache, display, url, &Revision::commit(commit), verbose) {
-            Ok(checkout) => return Ok(checkout),
-            Err(e) => log(verbose, &format!("  ⚠ {e}")),
-        }
-    }
-
-    for revision in git::resolve_tags(url, &package.tag_candidates())? {
-        let checkout = obtain(cache, display, url, &revision, verbose)?;
-        let RevisionKind::Tag(tag) = &revision.kind else {
-            return Ok(checkout);
-        };
-        match manifest_version(&checkout.path, package) {
-            Some(found) if package.is_plain_tag(tag) && found != package.version => {
-                log(verbose, &format!("  ⚠ Tag {tag} contains {found}"));
-            }
-            _ => return Ok(checkout),
-        }
-    }
-
-    let recorded = match &package.commit {
-        Some(commit) => format!("its recorded commit {commit} is not available"),
-        None => format!("{} recorded no commit", package.registry.label()),
-    };
-    Err(Error::VersionNotFound(format!(
-        "Could not find the source of {name}@{version} in {url}: {recorded}, and no tag matches \
-         that version. If you know the right ref, use `opensrc path {display}@<ref>`.",
-        name = package.name,
-        version = package.version,
-    )))
 }
 
-fn cached_package(
-    cache: &Cache,
-    registry: Registry,
-    name: &str,
-    version: &str,
-) -> Result<Option<FetchOutcome>> {
-    Ok(cache
-        .index()?
-        .package(registry, name, version)
-        .map(|entry| FetchOutcome {
-            path: cache.absolute(&entry.path),
-            name: entry.name.clone(),
-            version: entry.version.clone(),
-            source_label: registry.label().to_string(),
-            from_cache: true,
+impl Fetcher {
+    pub fn open(verbose: bool) -> Result<Self> {
+        Ok(Self {
+            cache: Cache::open()?,
+            local: LocalClones::open(),
+            verbose,
         })
-        .filter(|outcome| outcome.path.exists()))
-}
-
-fn ensure_package_cached(
-    cache: &Cache,
-    spec: &str,
-    cwd: &str,
-    verbose: bool,
-) -> Result<FetchOutcome> {
-    let PackageSpec {
-        registry,
-        name,
-        mut version,
-    } = parse_package_spec(spec);
-
-    if version.is_none() && registry == Registry::Npm {
-        version = detect_installed_version(&name, Path::new(cwd));
     }
-    if let Some(version) = &version {
-        if let Some(outcome) = cached_package(cache, registry, &name, version)? {
+
+    /// Get the source of a package or repo, fetching it if necessary.
+    pub fn ensure(&self, spec: &str, cwd: &str) -> Result<FetchOutcome> {
+        if detect_input_type(spec) == "repo" {
+            self.ensure_repo(spec)
+        } else {
+            self.ensure_package(spec, cwd)
+        }
+    }
+
+    fn log(&self, msg: &str) {
+        if self.verbose {
+            eprintln!("{msg}");
+        }
+    }
+
+    fn ensure_package(&self, spec: &str, cwd: &str) -> Result<FetchOutcome> {
+        let PackageSpec {
+            registry,
+            name,
+            mut version,
+        } = parse_package_spec(spec);
+
+        if version.is_none() && registry == Registry::Npm {
+            version = detect_installed_version(&name, Path::new(cwd));
+        }
+        if let Some(version) = &version {
+            if let Some(outcome) = self.cached_package(registry, &name, version)? {
+                return Ok(outcome);
+            }
+        }
+
+        self.log(&format!("Fetching {name} from {}...", registry.label()));
+        let package = resolve_package(&PackageSpec {
+            registry,
+            name,
+            version,
+        })?;
+        // With no version requested, only now is it known which one is wanted.
+        if let Some(outcome) = self.cached_package(registry, &package.name, &package.version)? {
             return Ok(outcome);
         }
+
+        let display = get_repo_display_name(&package.repo_url).ok_or_else(|| {
+            Error::Other(format!(
+                "Could not parse repository URL: {}",
+                package.repo_url
+            ))
+        })?;
+        let checkout = self.obtain_release(&package, &display, &format!("https://{display}"))?;
+        self.store_package(package, checkout)
     }
 
-    log(
-        verbose,
-        &format!("Fetching {name} from {}...", registry.label()),
-    );
-    let package = resolve_package(&PackageSpec {
-        registry,
-        name,
-        version,
-    })?;
-    // With no version requested, only now is it known which one is wanted.
-    if let Some(outcome) = cached_package(cache, registry, &package.name, &package.version)? {
-        return Ok(outcome);
+    fn store_package(&self, package: ResolvedPackage, checkout: Checkout) -> Result<FetchOutcome> {
+        let directory = package_directory(&checkout.path, &package);
+        let (path, origin, note) = match checkout.cached {
+            None => (
+                checkout.path.join(directory),
+                Origin::Local,
+                Some(local::describe(&checkout.path)),
+            ),
+            Some(CachedCheckout { relative, staging }) => {
+                let path = match directory.as_str() {
+                    "" => relative,
+                    directory => format!("{relative}/{directory}"),
+                };
+                let entry = PackageEntry {
+                    name: package.name.clone(),
+                    version: package.version.clone(),
+                    registry: package.registry,
+                    path: path.clone(),
+                    fetched_at: now_iso(),
+                };
+                self.cache.insert(SourceEntry::Package(entry), staging)?;
+                (self.cache.absolute(&path), Origin::Fetched, None)
+            }
+        };
+        Ok(FetchOutcome {
+            path,
+            name: package.name,
+            version: package.version,
+            source_label: package.registry.label().to_string(),
+            origin,
+            note,
+        })
     }
 
-    let display = get_repo_display_name(&package.repo_url).ok_or_else(|| {
-        Error::Other(format!(
-            "Could not parse repository URL: {}",
-            package.repo_url
-        ))
-    })?;
-    let url = format!("https://{display}");
-    let checkout = obtain_release(cache, &package, &display, &url, verbose)?;
-
-    let path = match package_directory(&checkout.path, &package) {
-        dir if dir.is_empty() => checkout.relative,
-        dir => format!("{}/{dir}", checkout.relative),
-    };
-    let entry = PackageEntry {
-        name: package.name.clone(),
-        version: package.version.clone(),
-        registry,
-        path: path.clone(),
-        fetched_at: now_iso(),
-    };
-    cache.insert(SourceEntry::Package(entry), checkout.staging)?;
-
-    Ok(FetchOutcome {
-        path: cache.absolute(&path),
-        name: package.name,
-        version: package.version,
-        source_label: registry.label().to_string(),
-        from_cache: false,
-    })
-}
-
-fn ensure_repo_cached(cache: &Cache, spec: &str, verbose: bool) -> Result<FetchOutcome> {
-    let repo = parse_repo_spec(spec).ok_or_else(|| Error::InvalidRepoSpec(spec.to_string()))?;
-    let name = repo.display_name();
-    let url = repo.url();
-    let cached = |version: &str| -> Result<Option<FetchOutcome>> {
-        Ok(cache
-            .index()?
-            .repo(&name, version)
+    fn cached_package(
+        &self,
+        registry: Registry,
+        name: &str,
+        version: &str,
+    ) -> Result<Option<FetchOutcome>> {
+        let index = self.cache.index()?;
+        Ok(index
+            .package(registry, name, version)
             .map(|entry| FetchOutcome {
-                path: cache.absolute(&entry.path),
+                path: self.cache.absolute(&entry.path),
+                name: entry.name.clone(),
+                version: entry.version.clone(),
+                source_label: registry.label().to_string(),
+                origin: Origin::Cached,
+                note: None,
+            })
+            .filter(|outcome| outcome.path.exists()))
+    }
+
+    fn ensure_repo(&self, spec: &str) -> Result<FetchOutcome> {
+        let repo = parse_repo_spec(spec).ok_or_else(|| Error::InvalidRepoSpec(spec.to_string()))?;
+        if let Some(outcome) = self.local_repo(&repo) {
+            return Ok(outcome);
+        }
+        if let Some(git_ref) = &repo.git_ref {
+            if let Some(outcome) = self.cached_repo(&repo, git_ref)? {
+                return Ok(outcome);
+            }
+        }
+        self.fetch_repo(&repo, &repo.url())
+    }
+
+    fn fetch_repo(&self, repo: &RepoSpec, url: &str) -> Result<FetchOutcome> {
+        let name = repo.display_name();
+        let revision = git::resolve_ref(url, repo.git_ref.as_deref())?;
+        let version = match &revision.kind {
+            RevisionKind::Branch(name) | RevisionKind::Tag(name) => name.clone(),
+            RevisionKind::Commit => revision.commit.clone(),
+        };
+        if let Some(mut outcome) = self.cached_repo(repo, &version)? {
+            if git::head(&outcome.path).is_ok_and(|head| head != revision.commit) {
+                outcome.note = Some(format!(
+                    "This copy of {name} is not at the latest {version}. To update it: \
+                     git -C {} pull --ff-only",
+                    outcome.path.display()
+                ));
+            }
+            return Ok(outcome);
+        }
+
+        self.log(&format!("Fetching {name}..."));
+        let checkout = self.obtain(&name, url, &revision)?;
+        let (path, origin, note) = match checkout.cached {
+            None => {
+                let note = local::describe(&checkout.path);
+                (checkout.path, Origin::Local, Some(note))
+            }
+            Some(CachedCheckout { relative, staging }) => {
+                let path = self.cache.absolute(&relative);
+                let entry = RepoEntry {
+                    name: name.clone(),
+                    version: version.clone(),
+                    path: relative,
+                    fetched_at: now_iso(),
+                };
+                self.cache.insert(SourceEntry::Repo(entry), staging)?;
+                (path, Origin::Fetched, None)
+            }
+        };
+        Ok(FetchOutcome {
+            path,
+            name,
+            version,
+            source_label: repo.host.clone(),
+            origin,
+            note,
+        })
+    }
+
+    /// The user's own clone, when no ref is requested or it is on that branch.
+    fn local_repo(&self, repo: &RepoSpec) -> Option<FetchOutcome> {
+        let name = repo.display_name();
+        let path = self.local.find(&name)?;
+        let branch = git::current_branch(&path);
+        if repo.git_ref.is_some() && repo.git_ref != branch {
+            return None;
+        }
+        Some(FetchOutcome {
+            version: branch.or_else(|| git::head(&path).ok())?,
+            note: Some(local::describe(&path)),
+            path,
+            name,
+            source_label: repo.host.clone(),
+            origin: Origin::Local,
+        })
+    }
+
+    fn cached_repo(&self, repo: &RepoSpec, version: &str) -> Result<Option<FetchOutcome>> {
+        let index = self.cache.index()?;
+        Ok(index
+            .repo(&repo.display_name(), version)
+            .map(|entry| FetchOutcome {
+                path: self.cache.absolute(&entry.path),
                 name: entry.name.clone(),
                 version: entry.version.clone(),
                 source_label: repo.host.clone(),
-                from_cache: true,
+                origin: Origin::Cached,
+                note: None,
             })
             .filter(|outcome| outcome.path.exists()))
-    };
-
-    if let Some(git_ref) = &repo.git_ref {
-        if let Some(outcome) = cached(git_ref)? {
-            return Ok(outcome);
-        }
     }
 
-    let revision = git::resolve_ref(&url, repo.git_ref.as_deref())?;
-    let version = match &revision.kind {
-        RevisionKind::Branch(name) | RevisionKind::Tag(name) => name.clone(),
-        RevisionKind::Commit => revision.commit.clone(),
-    };
-    if let Some(outcome) = cached(&version)? {
-        if git::head(&outcome.path).is_ok_and(|head| head != revision.commit) {
-            eprintln!(
-                "Note: this copy of {name} is not at the latest {version}. To update it: \
-                 git -C {} pull --ff-only",
-                outcome.path.display()
-            );
+    /// Obtain the source of exactly this release: the commit the registry
+    /// recorded, then a tag that names the release. Anything else is an error.
+    fn obtain_release(
+        &self,
+        package: &ResolvedPackage,
+        display: &str,
+        url: &str,
+    ) -> Result<Checkout> {
+        if let Some(commit) = &package.commit {
+            match self.obtain(display, url, &Revision::commit(commit)) {
+                Ok(checkout) => return Ok(checkout),
+                Err(e) => self.log(&format!("  ⚠ {e}")),
+            }
         }
-        return Ok(outcome);
+
+        for revision in git::resolve_tags(url, &package.tag_candidates())? {
+            let checkout = self.obtain(display, url, &revision)?;
+            let RevisionKind::Tag(tag) = &revision.kind else {
+                return Ok(checkout);
+            };
+            match manifest_version(&checkout.path, package) {
+                Some(found) if package.is_plain_tag(tag) && found != package.version => {
+                    self.log(&format!("  ⚠ Tag {tag} contains {found}"));
+                }
+                _ => return Ok(checkout),
+            }
+        }
+
+        let recorded = match &package.commit {
+            Some(commit) => format!("its recorded commit {commit} is not available"),
+            None => format!("{} recorded no commit", package.registry.label()),
+        };
+        Err(Error::VersionNotFound(format!(
+            "Could not find the source of {name}@{version} in {url}: {recorded}, and no tag \
+             matches that version. If you know the right ref, use `opensrc path {display}@<ref>`.",
+            name = package.name,
+            version = package.version,
+        )))
     }
 
-    log(verbose, &format!("Fetching {name}..."));
-    let checkout = obtain(cache, &name, &url, &revision, verbose)?;
-    let entry = RepoEntry {
-        name: name.clone(),
-        version: version.clone(),
-        path: checkout.relative.clone(),
-        fetched_at: now_iso(),
-    };
-    cache.insert(SourceEntry::Repo(entry), checkout.staging)?;
+    /// Obtain exactly `revision`: from the user's own clone if it is there and
+    /// unmodified, from the cache, or by cloning.
+    fn obtain(&self, display: &str, url: &str, revision: &Revision) -> Result<Checkout> {
+        if let Some(path) = self.local.find(display) {
+            let matches = git::head(&path).is_ok_and(|head| head == revision.commit);
+            if matches && git::is_unmodified(&path) {
+                return Ok(Checkout { path, cached: None });
+            }
+        }
 
-    Ok(FetchOutcome {
-        path: cache.absolute(&checkout.relative),
-        name,
-        version,
-        source_label: repo.host,
-        from_cache: false,
-    })
-}
+        let relative = checkout_path(display, revision)?;
+        let path = self.cache.absolute(&relative);
+        if path.exists() {
+            return Ok(Checkout {
+                path,
+                cached: Some(CachedCheckout {
+                    relative,
+                    staging: None,
+                }),
+            });
+        }
 
-/// Ensure the given spec (package or repo) is cached locally, fetching it if
-/// necessary. Returns information about where it ended up on disk.
-pub fn ensure_cached(cache: &Cache, spec: &str, cwd: &str, verbose: bool) -> Result<FetchOutcome> {
-    if detect_input_type(spec) == "repo" {
-        ensure_repo_cached(cache, spec, verbose)
-    } else {
-        ensure_package_cached(cache, spec, cwd, verbose)
+        self.log(&format!("  → Cloning {revision}..."));
+        let staging = self.cache.stage()?;
+        git::checkout(url, revision, staging.path())?;
+        Ok(Checkout {
+            path: staging.path().to_path_buf(),
+            cached: Some(CachedCheckout {
+                relative,
+                staging: Some(staging),
+            }),
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::cache::test_support::TestCache;
     use crate::core::git::test_support::TestRepo;
 
     const DISPLAY: &str = "github.com/acme/widget";
@@ -325,9 +403,29 @@ mod tests {
         )
     }
 
+    /// A fetcher whose cache and local clones live beside the test repository.
+    fn fetcher(repo: &TestRepo) -> Fetcher {
+        Fetcher {
+            cache: Cache::at(repo.dir.join("cache")),
+            local: LocalClones::at(Some(repo.dir.join("local"))),
+            verbose: false,
+        }
+    }
+
+    /// Clone the test repository the way a user would, with a GitHub origin.
+    fn local_clone(repo: &TestRepo) -> PathBuf {
+        let path = repo.dir.join("local/widget");
+        let revision = git::resolve_ref(&repo.url(), None).unwrap();
+        git::checkout(&repo.url(), &revision, &path).unwrap();
+        let config = path.join(".git/config");
+        let content = fs::read_to_string(&config).unwrap();
+        let github = "git@github.com:Acme/Widget.git";
+        fs::write(&config, content.replace(&repo.url(), github)).unwrap();
+        path
+    }
+
     fn fetched_version(repo: &TestRepo, package: &ResolvedPackage) -> Result<String> {
-        let test = TestCache::new(repo.dir.file_name().unwrap().to_str().unwrap());
-        let checkout = obtain_release(&test.cache, package, DISPLAY, &repo.url(), false)?;
+        let checkout = fetcher(repo).obtain_release(package, DISPLAY, &repo.url())?;
         Ok(manifest_version(&checkout.path, package).unwrap())
     }
 
@@ -376,39 +474,108 @@ mod tests {
     #[test]
     fn packages_sharing_only_a_version_number_get_their_own_source() {
         let repo = TestRepo::new("release-same-version");
-        let test = TestCache::new("same-version");
         repo.commit("file", "a");
         repo.git(&["tag", "a@1.0.0"]);
         repo.commit("file", "b");
         repo.git(&["tag", "b@1.0.0"]);
 
+        let fetcher = fetcher(&repo);
         for name in ["a", "b"] {
             let mut package = package("1.0.0", None);
             package.name = name.into();
-            package.repo_directory = None;
-            let checkout =
-                obtain_release(&test.cache, &package, DISPLAY, &repo.url(), false).unwrap();
-            let entry = PackageEntry {
-                name: name.into(),
-                version: "1.0.0".into(),
-                registry: Registry::Npm,
-                path: checkout.relative.clone(),
-                fetched_at: now_iso(),
-            };
-            test.cache
-                .insert(SourceEntry::Package(entry), checkout.staging)
+            let checkout = fetcher
+                .obtain_release(&package, DISPLAY, &repo.url())
                 .unwrap();
-            let file = test.cache.absolute(&checkout.relative).join("file");
-            assert_eq!(fs::read_to_string(file).unwrap(), name);
+            let outcome = fetcher.store_package(package, checkout).unwrap();
+            let content = fs::read_to_string(outcome.path.join("file")).unwrap();
+            assert_eq!(content, name);
         }
     }
 
     #[test]
+    fn a_local_clone_is_used_when_no_ref_is_requested() {
+        let repo = TestRepo::new("local-default");
+        repo.commit("file", "one");
+        let clone = local_clone(&repo);
+
+        let outcome = fetcher(&repo).ensure("acme/widget", ".").unwrap();
+        assert_eq!(outcome.path, clone);
+        assert_eq!(outcome.version, "trunk");
+        assert_eq!(outcome.origin, Origin::Local);
+        assert!(outcome.note.unwrap().contains("branch trunk"));
+    }
+
+    #[test]
+    fn a_local_clone_is_used_only_at_the_requested_version() {
+        let repo = TestRepo::new("local-version");
+        let old = release(&repo, "1.0.0");
+        let new = release(&repo, "2.0.0");
+        let clone = local_clone(&repo);
+        let fetcher = fetcher(&repo);
+        let get = |version: &str, commit: &str| {
+            let package = package(version, Some(commit.to_string()));
+            let checkout = fetcher
+                .obtain_release(&package, DISPLAY, &repo.url())
+                .unwrap();
+            fetcher.store_package(package, checkout).unwrap()
+        };
+
+        let current = get("2.0.0", &new);
+        assert_eq!(current.origin, Origin::Local);
+        assert_eq!(current.path, clone.join("packages/widget"));
+
+        let previous = get("1.0.0", &old);
+        assert_eq!(previous.origin, Origin::Fetched);
+        assert!(!previous.path.starts_with(&clone));
+        assert_eq!(git::head(&clone).unwrap(), new);
+
+        // Edited files are no longer that version.
+        fs::write(clone.join("packages/widget/package.json"), "{}").unwrap();
+        assert_eq!(get("2.0.0", &new).origin, Origin::Fetched);
+    }
+
+    #[test]
+    fn another_ref_than_the_local_branch_is_fetched() {
+        let repo = TestRepo::new("local-other-ref");
+        repo.commit("file", "one");
+        repo.git(&["tag", "v1"]);
+        repo.commit("file", "two");
+        let clone = local_clone(&repo);
+        let fetcher = fetcher(&repo);
+
+        let spec = parse_repo_spec("acme/widget@v1").unwrap();
+        assert!(fetcher.local_repo(&spec).is_none());
+        let outcome = fetcher.fetch_repo(&spec, &repo.url()).unwrap();
+        assert_eq!(outcome.origin, Origin::Fetched);
+        assert!(!outcome.path.starts_with(&clone));
+        assert_eq!(
+            fs::read_to_string(outcome.path.join("file")).unwrap(),
+            "one"
+        );
+    }
+
+    #[test]
+    fn a_cached_branch_that_is_behind_says_so() {
+        let repo = TestRepo::new("behind");
+        repo.commit("file", "one");
+        let fetcher = fetcher(&repo);
+        let spec = parse_repo_spec("acme/widget").unwrap();
+        let get = || fetcher.fetch_repo(&spec, &repo.url()).unwrap();
+
+        assert_eq!(get().origin, Origin::Fetched);
+        assert_eq!(get().note, None);
+        repo.commit("file", "two");
+        let outcome = get();
+        assert_eq!(outcome.origin, Origin::Cached);
+        assert!(outcome.note.unwrap().contains("not at the latest trunk"));
+    }
+
+    #[test]
     fn package_directory_stays_inside_the_checkout() {
-        let test = TestCache::new("package-directory");
-        let checkout = test.cache.absolute("checkout");
+        let repo = TestRepo::new("package-directory");
+        let checkout = repo.dir.join("checkout");
         fs::create_dir_all(checkout.join("packages/widget")).unwrap();
-        fs::create_dir_all(test.cache.absolute("outside")).unwrap();
+        fs::create_dir_all(repo.dir.join("outside")).unwrap();
 
         for (dir, expected) in [
             ("./packages/widget/", "packages/widget"),
