@@ -119,7 +119,7 @@ opensrc clean --crates   # only crates.io packages
 ## How It Works
 
 1. Resolves the package to a git repository URL via registry APIs
-2. Detects the installed version from lockfiles (npm only) or uses latest
+2. Detects the installed version from `node_modules` or lockfiles, including `bun.lock` (npm only), or uses latest
 3. Shallow-clones the repo at the commit the registry recorded for that release, or at a tag that names it
 4. Caches in `~/.opensrc/repos/<host>/<owner>/<repo>/<commit or branch>/`, keeping the Git data
 5. Tracks metadata in `~/.opensrc/sources.json`

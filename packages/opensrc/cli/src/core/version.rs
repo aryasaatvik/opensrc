@@ -57,10 +57,11 @@ fn version_from_yarn_lock(package_name: &str, cwd: &Path) -> Option<String> {
     parse_yarn_lock(&content, package_name)
 }
 
-fn version_from_bun_lock(package_name: &str, cwd: &Path) -> Option<String> {
-    let path = cwd.join("bun.lock");
-    let content = fs::read_to_string(path).ok()?;
-    parse_bun_lock(&content, package_name)
+fn version_from_bun_lock(package_name: &str, dir: &Path, cwd: &Path) -> Option<String> {
+    let content = fs::read_to_string(dir.join("bun.lock")).ok()?;
+    // Bun keys workspaces by their path from the lockfile, "" for the root.
+    let workspace = cwd.strip_prefix(dir).ok()?.to_str()?.replace('\\', "/");
+    parse_bun_lock(&content, package_name, &workspace)
 }
 
 /// Best-guess fallback: strips range prefixes (^, ~, >=) from package.json
@@ -97,13 +98,37 @@ fn parse_package_json_version(content: &str, package_name: &str) -> Option<Strin
 
 /// Detect the installed version of an npm package from lockfiles and node_modules.
 /// Priority: node_modules > package-lock.json > pnpm-lock.yaml > yarn.lock > bun.lock > package.json
+///
+/// Parent directories are searched too, nearest first, because a workspace
+/// keeps its lockfile at the root. The search ends at the repository root.
 pub fn detect_installed_version(package_name: &str, cwd: &Path) -> Option<String> {
-    version_from_node_modules(package_name, cwd)
-        .or_else(|| version_from_package_lock(package_name, cwd))
-        .or_else(|| version_from_pnpm_lock(package_name, cwd))
-        .or_else(|| version_from_yarn_lock(package_name, cwd))
-        .or_else(|| version_from_bun_lock(package_name, cwd))
-        .or_else(|| version_from_package_json(package_name, cwd))
+    let cwd = cwd.canonicalize().ok()?;
+    project_dirs(&cwd, dirs::home_dir().as_deref())
+        .iter()
+        .find_map(|dir| {
+            version_from_node_modules(package_name, dir)
+                .or_else(|| version_from_package_lock(package_name, dir))
+                .or_else(|| version_from_pnpm_lock(package_name, dir))
+                .or_else(|| version_from_yarn_lock(package_name, dir))
+                .or_else(|| version_from_bun_lock(package_name, dir, &cwd))
+        })
+        .or_else(|| version_from_package_json(package_name, &cwd))
+}
+
+/// `cwd` and its parents up to the repository root, or up to but excluding the
+/// home directory, where a stray node_modules would belong to no project.
+fn project_dirs<'a>(cwd: &'a Path, home: Option<&Path>) -> Vec<&'a Path> {
+    let mut dirs = Vec::new();
+    for dir in cwd.ancestors() {
+        if dir != cwd && Some(dir) == home {
+            break;
+        }
+        dirs.push(dir);
+        if dir.join(".git").exists() {
+            break;
+        }
+    }
+    dirs
 }
 
 // ---------------------------------------------------------------------------
@@ -596,7 +621,12 @@ fn parse_yarn_lock(text: &str, pkg: &str) -> Option<String> {
 /// authoritative `name@version` is read from element `[0]`, not the key. We
 /// match the key against `package_name` (the deduped top-level entry) and then
 /// extract the version from `[0]`.
-fn parse_bun_lock(text: &str, pkg: &str) -> Option<String> {
+///
+/// A workspace that needs another version than the top-level one has its own
+/// entry, keyed `"<workspace name>/<package>"`, which wins for that workspace.
+/// `workspace` is the directory being asked about, relative to the lockfile. It
+/// may lie inside a workspace.
+fn parse_bun_lock(text: &str, pkg: &str, workspace: &str) -> Option<String> {
     let options = jsonc_parser::ParseOptions {
         allow_comments: true,
         allow_loose_object_property_names: true,
@@ -604,7 +634,14 @@ fn parse_bun_lock(text: &str, pkg: &str) -> Option<String> {
     };
     let value = jsonc_parser::parse_to_serde_value(text, &options).ok()??;
 
-    let entry = value.get("packages")?.get(pkg)?;
+    let packages = value.get("packages")?;
+    let workspace_entry = Path::new(workspace)
+        .ancestors()
+        .filter_map(|dir| dir.to_str())
+        .filter(|dir| !dir.is_empty())
+        .find_map(|dir| value.get("workspaces")?.get(dir)?.get("name")?.as_str())
+        .and_then(|name| packages.get(format!("{name}/{pkg}")));
+    let entry = workspace_entry.or_else(|| packages.get(pkg))?;
     // The descriptor is element [0]: "name@version".
     let descriptor = entry.get(0)?.as_str()?;
     // Split on the LAST '@' so scoped names ("@scope/pkg@1.2.3") resolve: the
@@ -1500,12 +1537,12 @@ version \"file:../my-lib\"\n";
     "zod": ["zod@3.25.76", "", {}, "sha512-ghi=="],
   }
 }"#;
-        assert_eq!(parse_bun_lock(text, "foo"), Some("1.4.2".to_string()));
+        assert_eq!(parse_bun_lock(text, "foo", ""), Some("1.4.2".to_string()));
         assert_eq!(
-            parse_bun_lock(text, "@scope/pkg"),
+            parse_bun_lock(text, "@scope/pkg", ""),
             Some("1.2.3".to_string())
         );
-        assert_eq!(parse_bun_lock(text, "zod"), Some("3.25.76".to_string()));
+        assert_eq!(parse_bun_lock(text, "zod", ""), Some("3.25.76".to_string()));
     }
 
     #[test]
@@ -1519,7 +1556,7 @@ version \"file:../my-lib\"\n";
     "foo": ["foo@1.4.2", "", {}, "sha512-abc=="],
   }
 }"#;
-        assert_eq!(parse_bun_lock(text, "foo"), Some("1.4.2".to_string()));
+        assert_eq!(parse_bun_lock(text, "foo", ""), Some("1.4.2".to_string()));
     }
 
     #[test]
@@ -1532,7 +1569,7 @@ version \"file:../my-lib\"\n";
   }
 }"#;
         assert_eq!(
-            parse_bun_lock(text, "@ai-sdk/provider-utils-v6"),
+            parse_bun_lock(text, "@ai-sdk/provider-utils-v6", ""),
             Some("4.0.27".to_string())
         );
     }
@@ -1544,7 +1581,7 @@ version \"file:../my-lib\"\n";
     "foo": ["foo@1.0.0", "", {}, "sha512-abc=="],
   }
 }"#;
-        assert_eq!(parse_bun_lock(text, "bar"), None);
+        assert_eq!(parse_bun_lock(text, "bar", ""), None);
     }
 
     #[test]
@@ -1555,11 +1592,83 @@ version \"file:../my-lib\"\n";
     "foo-bar": ["foo-bar@9.9.9", "", {}, "sha512-abc=="],
   }
 }"#;
-        assert_eq!(parse_bun_lock(text, "foo"), None);
+        assert_eq!(parse_bun_lock(text, "foo", ""), None);
     }
 
     #[test]
     fn bun_lock_invalid_returns_none() {
-        assert_eq!(parse_bun_lock("not json at all", "foo"), None);
+        assert_eq!(parse_bun_lock("not json at all", "foo", ""), None);
+    }
+
+    #[test]
+    fn bun_lock_uses_the_version_of_the_workspace() {
+        let text = r#"{
+  "workspaces": {
+    "": { "name": "root" },
+    "apps/web": { "name": "@acme/web" },
+    "apps/api": { "name": "@acme/api" },
+  },
+  "packages": {
+    "zod": ["zod@4.1.0", "", {}, "sha512-a=="],
+    "@acme/web/zod": ["zod@3.25.0", "", {}, "sha512-b=="],
+  }
+}"#;
+        for (workspace, version) in [
+            ("", "4.1.0"),
+            ("apps/web", "3.25.0"),
+            ("apps/web/src/routes", "3.25.0"),
+            ("apps/api", "4.1.0"),
+            ("scripts", "4.1.0"),
+        ] {
+            assert_eq!(
+                parse_bun_lock(text, "zod", workspace),
+                Some(version.to_string()),
+                "{workspace}"
+            );
+        }
+    }
+
+    #[test]
+    fn versions_are_found_from_inside_a_workspace() {
+        let root = std::env::temp_dir().join(format!("opensrc-version-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let repo = root.join("repo");
+        let app = repo.join("apps/web");
+        fs::create_dir_all(&app).unwrap();
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::write(
+            repo.join("bun.lock"),
+            r#"{ "workspaces": { "apps/web": { "name": "web" } },
+                 "packages": { "zod": ["zod@4.1.0"], "web/zod": ["zod@3.25.0"] } }"#,
+        )
+        .unwrap();
+        // The range would otherwise be mistaken for the installed version.
+        fs::write(
+            app.join("package.json"),
+            r#"{"dependencies":{"zod":"^3.0.0"}}"#,
+        )
+        .unwrap();
+        // Outside the repository, so it must not be considered.
+        fs::write(
+            root.join("bun.lock"),
+            r#"{ "packages": { "other": ["other@1.0.0"] } }"#,
+        )
+        .unwrap();
+
+        let detect = |name: &str, dir: &Path| detect_installed_version(name, dir);
+        assert_eq!(detect("zod", &app), Some("3.25.0".into()));
+        assert_eq!(detect("zod", &repo), Some("4.1.0".into()));
+        assert_eq!(detect("other", &app), None);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn the_home_directory_is_not_a_project() {
+        let home = Path::new("/home/me");
+        let dirs = project_dirs(Path::new("/home/me/work/app"), Some(home));
+        assert_eq!(
+            dirs,
+            [Path::new("/home/me/work/app"), Path::new("/home/me/work")]
+        );
     }
 }

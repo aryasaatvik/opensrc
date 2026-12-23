@@ -47,7 +47,11 @@ For npm packages, opensrc tries to detect the version you're actually using in y
 2. `package-lock.json`
 3. `pnpm-lock.yaml`
 4. `yarn.lock`
-5. Falls back to the `latest` tag from the registry
+5. `bun.lock`, preferring the version of the workspace you are in
+6. The range in `package.json`, as a best guess
+7. Falls back to the `latest` tag from the registry
+
+It checks the current directory first, then each parent up to the repository root, because a workspace keeps its lockfile there.
 
 This means the cached source matches the version in your project, not just the latest release.
 
