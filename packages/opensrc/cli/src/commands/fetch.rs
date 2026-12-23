@@ -24,9 +24,6 @@ pub fn run(specs: &[String], cwd: Option<&str>, quiet: bool) -> Result<()> {
                 } else {
                     fetched += 1;
                     if !quiet {
-                        if let Some(warn) = &outcome.warning {
-                            println!("  ⚠ {warn}");
-                        }
                         println!(
                             "  ✓ Fetched {}@{} from {} ({})",
                             outcome.name,

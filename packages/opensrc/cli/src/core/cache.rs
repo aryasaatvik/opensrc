@@ -8,9 +8,9 @@ use super::error::{Error, Result};
 use super::registries::Registry;
 
 static RE_HTTPS_REPO: LazyLock<regex::Regex> =
-    LazyLock::new(|| regex::Regex::new(r"https?://([^/]+)/([^/]+)/([^/]+)").unwrap());
+    LazyLock::new(|| regex::Regex::new(r"https?://(?:[^/@]+@)?([^/]+)/([^/]+)/([^/#?]+)").unwrap());
 static RE_SSH_REPO: LazyLock<regex::Regex> =
-    LazyLock::new(|| regex::Regex::new(r"git@([^:]+):([^/]+)/(.+)").unwrap());
+    LazyLock::new(|| regex::Regex::new(r"git@([^:]+):([^/]+)/([^/#?]+)").unwrap());
 
 const OPENSRC_DIR: &str = ".opensrc";
 const REPOS_DIR: &str = "repos";
@@ -289,6 +289,15 @@ mod tests {
     #[test]
     fn test_parse_repo_url_ssh() {
         let result = parse_repo_url("git@github.com:colinhacks/zod.git").unwrap();
+        assert_eq!(
+            result,
+            ("github.com".into(), "colinhacks".into(), "zod".into())
+        );
+    }
+
+    #[test]
+    fn test_parse_repo_url_ignores_credentials_and_fragment() {
+        let result = parse_repo_url("https://user@github.com/colinhacks/zod.git#main").unwrap();
         assert_eq!(
             result,
             ("github.com".into(), "colinhacks".into(), "zod".into())

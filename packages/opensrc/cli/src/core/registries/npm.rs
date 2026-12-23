@@ -21,6 +21,19 @@ struct NpmRepository {
 #[derive(Deserialize)]
 struct NpmVersionInfo {
     repository: Option<NpmRepository>,
+    #[serde(rename = "gitHead")]
+    git_head: Option<String>,
+    dist: Option<NpmDist>,
+}
+
+#[derive(Deserialize)]
+struct NpmDist {
+    attestations: Option<NpmAttestations>,
+}
+
+#[derive(Deserialize)]
+struct NpmAttestations {
+    url: String,
 }
 
 #[derive(Deserialize)]
@@ -104,7 +117,46 @@ fn extract_repo_url(
         url
     };
 
-    Some((url, repo.directory.clone()))
+    Some((super::normalize_repo_url(&url), repo.directory.clone()))
+}
+
+/// The commit npm recorded for a release: `gitHead`, or the source commit in
+/// its signed build provenance.
+fn recorded_commit(info: &NpmVersionInfo) -> Option<String> {
+    let commit = info.git_head.clone().or_else(|| {
+        let url = &info.dist.as_ref()?.attestations.as_ref()?.url;
+        let attestations = super::http_client()
+            .get(url)
+            .send()
+            .ok()?
+            .error_for_status()
+            .ok()?
+            .json()
+            .ok()?;
+        provenance_commit(&attestations)
+    })?;
+    super::is_commit_hash(&commit).then_some(commit)
+}
+
+fn provenance_commit(response: &serde_json::Value) -> Option<String> {
+    use base64::prelude::{Engine, BASE64_STANDARD};
+
+    response["attestations"].as_array()?.iter().find_map(|a| {
+        if !a["predicateType"].as_str()?.contains("slsa.dev/provenance") {
+            return None;
+        }
+        let payload = a["bundle"]["dsseEnvelope"]["payload"].as_str()?;
+        let statement: serde_json::Value =
+            serde_json::from_slice(&BASE64_STANDARD.decode(payload).ok()?).ok()?;
+        let predicate = &statement["predicate"];
+        // SLSA v1 names the source under resolvedDependencies, v0.2 under
+        // configSource.
+        predicate["buildDefinition"]["resolvedDependencies"]
+            .as_array()
+            .and_then(|deps| deps.iter().find_map(|d| d["digest"]["gitCommit"].as_str()))
+            .or_else(|| predicate["invocation"]["configSource"]["digest"]["sha1"].as_str())
+            .map(str::to_string)
+    })
 }
 
 pub fn resolve_npm_package(name: &str, version: Option<&str>) -> Result<ResolvedPackage> {
@@ -148,7 +200,7 @@ pub fn resolve_npm_package(name: &str, version: Option<&str>) -> Result<Resolved
         ))
     })?;
 
-    let git_tag = format!("v{resolved_version}");
+    let commit = version_info.and_then(recorded_commit);
 
     Ok(ResolvedPackage {
         registry: Registry::Npm,
@@ -156,13 +208,52 @@ pub fn resolve_npm_package(name: &str, version: Option<&str>) -> Result<Resolved
         version: resolved_version,
         repo_url,
         repo_directory,
-        git_tag,
+        commit,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn attestations(predicate: serde_json::Value) -> serde_json::Value {
+        use base64::prelude::{Engine, BASE64_STANDARD};
+        let statement = serde_json::json!({ "predicate": predicate });
+        serde_json::json!({ "attestations": [
+            { "predicateType": "https://github.com/npm/attestation/publish/v0.1" },
+            {
+                "predicateType": "https://slsa.dev/provenance/v1",
+                "bundle": { "dsseEnvelope": {
+                    "payload": BASE64_STANDARD.encode(statement.to_string())
+                } }
+            }
+        ] })
+    }
+
+    #[test]
+    fn test_provenance_commit_slsa_v1() {
+        let response = attestations(serde_json::json!({
+            "buildDefinition": { "resolvedDependencies": [
+                { "uri": "git+https://github.com/o/r@refs/heads/main",
+                  "digest": { "gitCommit": "abc" } }
+            ] }
+        }));
+        assert_eq!(provenance_commit(&response), Some("abc".into()));
+    }
+
+    #[test]
+    fn test_provenance_commit_slsa_v0_2() {
+        let response = attestations(serde_json::json!({
+            "invocation": { "configSource": { "digest": { "sha1": "def" } } }
+        }));
+        assert_eq!(provenance_commit(&response), Some("def".into()));
+    }
+
+    #[test]
+    fn test_provenance_commit_absent() {
+        let response = serde_json::json!({ "attestations": [] });
+        assert_eq!(provenance_commit(&response), None);
+    }
 
     #[test]
     fn test_parse_npm_spec_simple() {

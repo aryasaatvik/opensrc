@@ -2,12 +2,12 @@
 
 ## Overview
 
-opensrc resolves packages from their registry, clones the source repository at the correct version tag, and caches it globally. Use `opensrc path` inside other commands to search, read, or explore the source.
+opensrc resolves packages from their registry, clones the source repository at exactly that version, and caches it globally. Use `opensrc path` inside other commands to search, read, or explore the source.
 
 ```
 rg "parse" $(opensrc path zod)
-→ resolves npm registry → finds GitHub repo + version tag
-→ git clone --depth 1 → cached at ~/.opensrc/repos/github.com/colinhacks/zod/v3.24.1/
+→ resolves npm registry → finds GitHub repo + release commit
+→ shallow clone → cached at ~/.opensrc/repos/github.com/colinhacks/zod/v3.24.1/
 → prints path to stdout → rg searches the source
 ```
 
@@ -17,12 +17,21 @@ When you run `opensrc path zod`, the following happens:
 
 1. **Registry lookup** — queries the npm registry for the `zod` package metadata
 2. **Repository detection** — extracts the `repository` field from `package.json` to find the source repo URL
-3. **Version tagging** — maps the installed or latest version to a git tag (e.g. `v3.24.1`)
-4. **Shallow clone** — runs `git clone --depth 1 --branch v3.24.1` for a fast, minimal checkout
+3. **Exact revision** — finds the commit that release was built from (see below)
+4. **Shallow clone** — fetches only that commit for a fast, minimal checkout
 5. **Cache storage** — stores the result in `~/.opensrc/repos/github.com/colinhacks/zod/v3.24.1/`
 6. **Path output** — prints the absolute path to stdout (progress goes to stderr so subshells work)
 
 On subsequent runs, steps 1-4 are skipped and the cached path is returned instantly.
+
+## Exact Revisions
+
+opensrc looks for the source of a release in this order:
+
+1. **The commit the registry recorded.** npm stores it as `gitHead` or in the package's signed build provenance. Published crates include it in `.cargo_vcs_info.json`.
+2. **A tag that names the release.** Tags with the package name come first (`ai@5.0.0`, `tokio-util-0.7.10`, `langchain-core==0.3.1`), then `v1.0.0` and `1.0.0`. For npm packages, a plain tag is rejected when the package's own `package.json` has a different version, because in a monorepo it can belong to a sibling package.
+
+If neither exists, the command fails. It never falls back to the default branch. `owner/repo@ref` works the same way for branches, tags and full commit hashes.
 
 ## Version Detection
 

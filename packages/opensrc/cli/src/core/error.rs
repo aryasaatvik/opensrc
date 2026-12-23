@@ -11,17 +11,17 @@ pub enum Error {
     #[error("{0}")]
     NoRepoUrl(String),
 
-    #[error("{0}")]
-    RepoNotFound(String),
-
-    #[error("{0}")]
-    AccessDenied(String),
-
-    #[error("GitHub API rate limit exceeded. Try again later or set GITHUB_TOKEN.")]
-    RateLimitExceeded,
+    #[error(
+        "Could not read {url}. Check that it exists. For a private repo, set GITHUB_TOKEN, \
+         GITLAB_TOKEN or BITBUCKET_TOKEN.\n{reason}"
+    )]
+    RepoUnreachable { url: String, reason: String },
 
     #[error("Invalid repository format: {0}")]
     InvalidRepoSpec(String),
+
+    #[error("{0}")]
+    Git(String),
 
     #[error("{0}")]
     CloneFailed(String),

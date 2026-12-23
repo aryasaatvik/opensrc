@@ -1,14 +1,17 @@
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 
 use crate::core::cache::{
-    get_absolute_path, get_package_info, get_repo_info, list_sources, now_iso, write_sources,
-    PackageEntry, RepoEntry,
+    get_absolute_path, get_package_info, get_repo_display_name, get_repo_info, get_repo_path,
+    get_repo_relative_path, list_sources, now_iso, write_sources, PackageEntry, RepoEntry,
 };
 use crate::core::error::{Error, Result};
-use crate::core::git::{fetch_repo_source, fetch_source};
-use crate::core::registries::repo::{parse_repo_spec, resolve_repo};
+use crate::core::git::{
+    checkout, remove_git_dir, resolve_ref, resolve_tags, Revision, RevisionKind,
+};
+use crate::core::registries::repo::parse_repo_spec;
 use crate::core::registries::{
-    detect_input_type, parse_package_spec, resolve_package, PackageSpec, Registry,
+    detect_input_type, parse_package_spec, resolve_package, PackageSpec, Registry, ResolvedPackage,
 };
 use crate::core::version::detect_installed_version;
 
@@ -19,13 +22,98 @@ pub struct FetchOutcome {
     pub version: String,
     pub source_label: String,
     pub from_cache: bool,
-    pub warning: Option<String>,
 }
 
 fn log(verbose: bool, msg: &str) {
     if verbose {
         eprintln!("{msg}");
     }
+}
+
+/// The version in the package's own manifest, when the checkout has a manifest
+/// for this package.
+fn manifest_version(checkout: &Path, package: &ResolvedPackage) -> Option<String> {
+    if package.registry != Registry::Npm {
+        return None;
+    }
+    let dir = checkout.join(package.repo_directory.as_deref().unwrap_or(""));
+    let manifest: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(dir.join("package.json")).ok()?).ok()?;
+    if manifest["name"].as_str()? != package.name {
+        return None;
+    }
+    // Some projects only write the real version while publishing.
+    manifest["version"]
+        .as_str()
+        .filter(|version| !version.starts_with("0.0.0"))
+        .map(str::to_string)
+}
+
+/// Check out the source of exactly this release: the commit the registry
+/// recorded, then a tag that names the release. Anything else is an error.
+fn checkout_release(
+    package: &ResolvedPackage,
+    url: &str,
+    target: &Path,
+    verbose: bool,
+) -> Result<()> {
+    if let Some(commit) = &package.commit {
+        let revision = Revision::commit(commit);
+        log(verbose, &format!("  → Cloning {revision}..."));
+        match checkout(url, &revision, target) {
+            Ok(()) => return Ok(()),
+            Err(e) => log(verbose, &format!("  ⚠ {e}")),
+        }
+    }
+
+    for revision in resolve_tags(url, &package.tag_candidates())? {
+        log(verbose, &format!("  → Cloning {revision}..."));
+        checkout(url, &revision, target)?;
+        let RevisionKind::Tag(tag) = &revision.kind else {
+            return Ok(());
+        };
+        match manifest_version(target, package) {
+            Some(found) if package.is_plain_tag(tag) && found != package.version => {
+                log(verbose, &format!("  ⚠ Tag {tag} contains {found}"));
+                fs::remove_dir_all(target)?;
+            }
+            _ => return Ok(()),
+        }
+    }
+
+    let recorded = match &package.commit {
+        Some(commit) => format!("its recorded commit {commit} is not available"),
+        None => format!("{} recorded no commit", package.registry.label()),
+    };
+    Err(Error::VersionNotFound(format!(
+        "Could not find the source of {name}@{version} in {url}: {recorded}, and no tag matches \
+         that version. If you know the right ref, use `opensrc path {repo}@<ref>`.",
+        name = package.name,
+        version = package.version,
+        repo = url.trim_start_matches("https://"),
+    )))
+}
+
+/// Returns the package's source directory, relative to the cache root.
+fn fetch_package(package: &ResolvedPackage, verbose: bool) -> Result<String> {
+    let display = get_repo_display_name(&package.repo_url).ok_or_else(|| {
+        Error::Other(format!(
+            "Could not parse repository URL: {}",
+            package.repo_url
+        ))
+    })?;
+
+    let target = get_repo_path(&display, &package.version)?;
+    if !target.exists() {
+        checkout_release(package, &format!("https://{display}"), &target, verbose)?;
+        remove_git_dir(&target);
+    }
+
+    let checkout = get_repo_relative_path(&display, &package.version);
+    Ok(match &package.repo_directory {
+        Some(dir) => format!("{checkout}/{dir}"),
+        None => checkout,
+    })
 }
 
 fn ensure_package_cached(spec: &str, cwd: &str, verbose: bool) -> Result<FetchOutcome> {
@@ -43,7 +131,6 @@ fn ensure_package_cached(spec: &str, cwd: &str, verbose: bool) -> Result<FetchOu
                     version: existing.version,
                     source_label: registry.label().to_string(),
                     from_cache: true,
-                    warning: None,
                 });
             }
         }
@@ -61,7 +148,6 @@ fn ensure_package_cached(spec: &str, cwd: &str, verbose: bool) -> Result<FetchOu
                         version: existing.version,
                         source_label: registry.label().to_string(),
                         from_cache: true,
-                        warning: None,
                     });
                 }
             }
@@ -79,27 +165,14 @@ fn ensure_package_cached(spec: &str, cwd: &str, verbose: bool) -> Result<FetchOu
         version,
     };
     let resolved = resolve_package(&pkg_spec)?;
-    log(verbose, &format!("  → Cloning at {}...", resolved.git_tag));
-
-    let result = fetch_source(&resolved)?;
-
-    if !result.success {
-        return Err(Error::CloneFailed(format!(
-            "Failed: {}",
-            result.error.as_deref().unwrap_or("unknown")
-        )));
-    }
-
-    if let Some(ref warn) = result.error {
-        log(verbose, &format!("  ⚠ {warn}"));
-    }
+    let relative_path = fetch_package(&resolved, verbose)?;
 
     let (mut packages, repos) = list_sources()?;
     let entry = PackageEntry {
-        name: result.package.clone(),
-        version: result.version.clone(),
-        registry: result.registry.unwrap_or(Registry::Npm),
-        path: result.path.clone(),
+        name: resolved.name.clone(),
+        version: resolved.version.clone(),
+        registry,
+        path: relative_path.clone(),
         fetched_at: now_iso(),
     };
     if let Some(idx) = packages
@@ -113,12 +186,11 @@ fn ensure_package_cached(spec: &str, cwd: &str, verbose: bool) -> Result<FetchOu
     write_sources(packages, repos)?;
 
     Ok(FetchOutcome {
-        path: get_absolute_path(&result.path)?,
-        name: result.package,
-        version: result.version,
+        path: get_absolute_path(&relative_path)?,
+        name: resolved.name,
+        version: resolved.version,
         source_label: registry.label().to_string(),
         from_cache: false,
-        warning: result.error,
     })
 }
 
@@ -126,7 +198,7 @@ fn ensure_repo_cached(spec: &str, verbose: bool) -> Result<FetchOutcome> {
     let repo_spec =
         parse_repo_spec(spec).ok_or_else(|| Error::InvalidRepoSpec(spec.to_string()))?;
 
-    let display = format!("{}/{}/{}", repo_spec.host, repo_spec.owner, repo_spec.repo);
+    let display = repo_spec.display_name();
 
     if let Some(ref r) = repo_spec.git_ref {
         if let Some(existing) = get_repo_info(&display)? {
@@ -137,7 +209,6 @@ fn ensure_repo_cached(spec: &str, verbose: bool) -> Result<FetchOutcome> {
                     version: existing.version,
                     source_label: repo_spec.host.clone(),
                     from_cache: true,
-                    warning: None,
                 });
             }
         }
@@ -147,27 +218,26 @@ fn ensure_repo_cached(spec: &str, verbose: bool) -> Result<FetchOutcome> {
         verbose,
         &format!("Fetching {}/{}...", repo_spec.owner, repo_spec.repo),
     );
-    let resolved = resolve_repo(&repo_spec)?;
-    log(verbose, &format!("  → Cloning at {}...", resolved.git_ref));
-
-    let result = fetch_repo_source(&resolved)?;
-
-    if !result.success {
-        return Err(Error::CloneFailed(format!(
-            "Failed: {}",
-            result.error.as_deref().unwrap_or("unknown")
-        )));
+    let url = repo_spec.url();
+    let revision = resolve_ref(&url, repo_spec.git_ref.as_deref())?;
+    let version = match (&repo_spec.git_ref, &revision.kind) {
+        (Some(git_ref), _) => git_ref.clone(),
+        (None, RevisionKind::Branch(name)) => name.clone(),
+        (None, _) => revision.commit.clone(),
+    };
+    let target = get_repo_path(&display, &version)?;
+    if !target.exists() {
+        log(verbose, &format!("  → Cloning {revision}..."));
+        checkout(&url, &revision, &target)?;
+        remove_git_dir(&target);
     }
-
-    if let Some(ref warn) = result.error {
-        log(verbose, &format!("  ⚠ {warn}"));
-    }
+    let relative_path = get_repo_relative_path(&display, &version);
 
     let (packages, mut repos) = list_sources()?;
     let entry = RepoEntry {
-        name: result.package.clone(),
-        version: result.version.clone(),
-        path: result.path.clone(),
+        name: display.clone(),
+        version: version.clone(),
+        path: relative_path.clone(),
         fetched_at: now_iso(),
     };
     if let Some(idx) = repos.iter().position(|r| r.name == entry.name) {
@@ -178,12 +248,11 @@ fn ensure_repo_cached(spec: &str, verbose: bool) -> Result<FetchOutcome> {
     write_sources(packages, repos)?;
 
     Ok(FetchOutcome {
-        path: get_absolute_path(&result.path)?,
-        name: result.package,
-        version: result.version,
+        path: get_absolute_path(&relative_path)?,
+        name: display,
+        version,
         source_label: repo_spec.host,
         from_cache: false,
-        warning: result.error,
     })
 }
 
@@ -194,5 +263,79 @@ pub fn ensure_cached(spec: &str, cwd: &str, verbose: bool) -> Result<FetchOutcom
         ensure_repo_cached(spec, verbose)
     } else {
         ensure_package_cached(spec, cwd, verbose)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::git::test_support::TestRepo;
+
+    fn package(version: &str, commit: Option<String>) -> ResolvedPackage {
+        ResolvedPackage {
+            registry: Registry::Npm,
+            name: "@acme/widget".into(),
+            version: version.into(),
+            repo_url: String::new(),
+            repo_directory: Some("packages/widget".into()),
+            commit,
+        }
+    }
+
+    fn release(repo: &TestRepo, version: &str) -> String {
+        repo.commit(
+            "packages/widget/package.json",
+            &format!(r#"{{"name":"@acme/widget","version":"{version}"}}"#),
+        )
+    }
+
+    fn fetched_version(repo: &TestRepo, package: &ResolvedPackage) -> Result<String> {
+        let target = repo.dir.join("clone");
+        checkout_release(package, &repo.url(), &target, false)?;
+        Ok(manifest_version(&target, package).unwrap())
+    }
+
+    #[test]
+    fn recorded_commit_wins_over_a_moved_tag() {
+        let repo = TestRepo::new("release-commit");
+        let commit = release(&repo, "1.0.0");
+        release(&repo, "2.0.0");
+        repo.git(&["tag", "v1.0.0"]);
+
+        let package = package("1.0.0", Some(commit));
+        assert_eq!(fetched_version(&repo, &package).unwrap(), "1.0.0");
+    }
+
+    #[test]
+    fn unavailable_commit_falls_back_to_the_tag() {
+        let repo = TestRepo::new("release-lost-commit");
+        release(&repo, "1.0.0");
+        repo.git(&["tag", "@acme/widget@1.0.0"]);
+        release(&repo, "2.0.0");
+
+        let missing = "1234567890123456789012345678901234567890".to_string();
+        let package = package("1.0.0", Some(missing));
+        assert_eq!(fetched_version(&repo, &package).unwrap(), "1.0.0");
+    }
+
+    #[test]
+    fn plain_tag_of_a_sibling_package_is_rejected() {
+        let repo = TestRepo::new("release-sibling");
+        release(&repo, "7.0.0");
+        repo.git(&["tag", "v1.0.0"]);
+
+        let error = fetched_version(&repo, &package("1.0.0", None)).unwrap_err();
+        assert!(matches!(error, Error::VersionNotFound(_)), "{error}");
+        assert!(!repo.dir.join("clone").exists());
+    }
+
+    #[test]
+    fn unknown_version_is_an_error_not_the_default_branch() {
+        let repo = TestRepo::new("release-missing");
+        release(&repo, "2.0.0");
+
+        let error = fetched_version(&repo, &package("1.0.0", None)).unwrap_err();
+        assert!(error.to_string().contains("@acme/widget@1.0.0"), "{error}");
+        assert!(!repo.dir.join("clone").exists());
     }
 }

@@ -1,257 +1,418 @@
 use std::fs;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
-use super::cache::{get_repo_display_name, get_repo_path, get_repo_relative_path};
 use super::error::{Error, Result};
-use super::registries::repo::ResolvedRepo;
-use super::registries::{authenticated_clone_url, Registry, ResolvedPackage};
+use super::registries::{authenticated_clone_url, is_commit_hash};
 
-#[derive(Debug)]
-pub struct FetchResult {
-    pub package: String,
-    pub version: String,
-    pub path: String,
-    pub success: bool,
-    pub error: Option<String>,
-    pub registry: Option<Registry>,
+/// Where a commit-pinned checkout records the commit it was made from.
+const PINNED_REF: &str = "refs/opensrc/source";
+
+/// The exact revision to check out, known before anything is downloaded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Revision {
+    pub commit: String,
+    pub kind: RevisionKind,
 }
 
-struct CloneResult {
-    success: bool,
-    error: Option<String>,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RevisionKind {
+    Branch(String),
+    Tag(String),
+    Commit,
 }
 
-fn git_clone_output(args: &[&str]) -> std::io::Result<std::process::Output> {
-    Command::new("git")
-        .args(args)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
+impl Revision {
+    pub fn commit(sha: &str) -> Self {
+        Self {
+            commit: sha.to_ascii_lowercase(),
+            kind: RevisionKind::Commit,
+        }
+    }
+
+    fn refspec(&self) -> String {
+        match &self.kind {
+            RevisionKind::Branch(name) => {
+                format!("+refs/heads/{name}:refs/remotes/origin/{name}")
+            }
+            RevisionKind::Tag(name) => format!("+refs/tags/{name}:refs/tags/{name}"),
+            RevisionKind::Commit => format!("+{}:{PINNED_REF}", self.commit),
+        }
+    }
+}
+
+impl std::fmt::Display for Revision {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let short = &self.commit[..self.commit.len().min(12)];
+        match &self.kind {
+            RevisionKind::Branch(name) => write!(f, "branch {name} ({short})"),
+            RevisionKind::Tag(name) => write!(f, "tag {name} ({short})"),
+            RevisionKind::Commit => write!(f, "commit {short}"),
+        }
+    }
+}
+
+/// A git command that never prompts and ignores any repository the caller's
+/// environment points at (such as when run from inside a git hook).
+fn git_command() -> Command {
+    let mut command = Command::new("git");
+    command
+        // Background maintenance would keep writing after the command returns.
+        .args(["-c", "gc.auto=0", "-c", "maintenance.auto=false"])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .stdin(Stdio::null());
+    command
+}
+
+/// Supply credentials for `url` through the environment, so tokens reach
+/// neither the process list nor the clone's own config.
+fn authenticate(command: &mut Command, url: &str) {
+    let authenticated = authenticated_clone_url(url);
+    if authenticated == url {
+        return;
+    }
+    let count: usize = std::env::var("GIT_CONFIG_COUNT")
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(0);
+    command
+        .env("GIT_CONFIG_COUNT", (count + 1).to_string())
+        .env(
+            format!("GIT_CONFIG_KEY_{count}"),
+            format!("url.{authenticated}.insteadOf"),
+        )
+        .env(format!("GIT_CONFIG_VALUE_{count}"), url);
+}
+
+fn run(mut command: Command) -> Result<String> {
+    let output = command
         .output()
+        .map_err(|e| Error::Other(format!("Failed to run git: {e}")))?;
+    if output.status.success() {
+        return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
+    }
+    Err(Error::Git(
+        String::from_utf8_lossy(&output.stderr).trim().to_string(),
+    ))
 }
 
-fn stderr_string(output: &std::process::Output) -> String {
-    String::from_utf8_lossy(&output.stderr).trim().to_string()
+fn git_in(dir: &Path, args: &[&str]) -> Result<String> {
+    let mut command = git_command();
+    command.arg("-C").arg(dir).args(args);
+    run(command)
 }
 
-fn clone_at_tag(repo_url: &str, target: &Path, version: &str) -> CloneResult {
-    let tags = [format!("v{version}"), version.to_string()];
-    let target_str = target.to_string_lossy();
-
-    for tag in &tags {
-        let output = git_clone_output(&[
-            "clone",
-            "--depth",
-            "1",
-            "--branch",
-            tag,
-            "--single-branch",
-            repo_url,
-            &target_str,
-        ]);
-
-        match output {
-            Ok(o) if o.status.success() => {
-                return CloneResult {
-                    success: true,
-                    error: None,
-                }
-            }
-            _ => {
-                let _ = fs::remove_dir_all(target);
-                continue;
-            }
-        }
-    }
-
-    let output = git_clone_output(&["clone", "--depth", "1", repo_url, &target_str]);
-
-    match output {
-        Ok(o) if o.status.success() => CloneResult {
-            success: true,
-            error: Some(format!(
-                "Could not find tag for version {version}, cloned default branch instead"
-            )),
-        },
-        Ok(o) => {
-            let stderr = stderr_string(&o);
-            let msg = if stderr.is_empty() {
-                "Failed to clone repository".to_string()
-            } else {
-                format!("Failed to clone repository: {stderr}")
-            };
-            CloneResult {
-                success: false,
-                error: Some(msg),
-            }
-        }
-        Err(e) => CloneResult {
-            success: false,
-            error: Some(format!("Failed to run git: {e}")),
-        },
-    }
+/// List the requested refs as `(name, commit)` pairs. Annotated tags also
+/// appear as `<name>^{}`, which is the commit they point at.
+fn ls_remote(url: &str, patterns: &[String]) -> Result<Vec<(String, String)>> {
+    let mut command = git_command();
+    authenticate(&mut command, url);
+    command
+        .args(["ls-remote", "--symref", "--", url])
+        .args(patterns);
+    let stdout = run(command).map_err(|e| Error::RepoUnreachable {
+        url: url.to_string(),
+        reason: e.to_string(),
+    })?;
+    Ok(stdout
+        .lines()
+        .filter_map(|line| line.split_once('\t'))
+        .map(|(value, name)| (name.to_string(), value.to_string()))
+        .collect())
 }
 
-fn clone_at_ref(repo_url: &str, target: &Path, git_ref: &str) -> CloneResult {
-    let target_str = target.to_string_lossy();
+fn find_commit(refs: &[(String, String)], name: &str) -> Option<String> {
+    let peeled = format!("{name}^{{}}");
+    refs.iter()
+        .find(|(n, _)| *n == peeled)
+        .or_else(|| refs.iter().find(|(n, _)| n == name))
+        .map(|(_, commit)| commit.clone())
+}
 
-    let output = git_clone_output(&[
-        "clone",
-        "--depth",
-        "1",
-        "--branch",
-        git_ref,
-        "--single-branch",
-        repo_url,
-        &target_str,
-    ]);
+/// The tags in `candidates` that exist in the repository, in the given order.
+pub fn resolve_tags(url: &str, candidates: &[String]) -> Result<Vec<Revision>> {
+    let patterns: Vec<String> = candidates
+        .iter()
+        .flat_map(|tag| [format!("refs/tags/{tag}"), format!("refs/tags/{tag}^{{}}")])
+        .collect();
+    let refs = ls_remote(url, &patterns)?;
+    Ok(candidates
+        .iter()
+        .filter_map(|tag| {
+            find_commit(&refs, &format!("refs/tags/{tag}")).map(|commit| Revision {
+                commit,
+                kind: RevisionKind::Tag(tag.clone()),
+            })
+        })
+        .collect())
+}
 
-    if let Ok(o) = output {
-        if o.status.success() {
-            return CloneResult {
-                success: true,
-                error: None,
-            };
-        }
+/// Resolve a branch, tag or full commit, or the default branch when no ref is
+/// given. A ref that does not exist is an error, never a fallback.
+pub fn resolve_ref(url: &str, git_ref: Option<&str>) -> Result<Revision> {
+    let Some(name) = git_ref else {
+        return resolve_default_branch(url);
+    };
+
+    let branch = format!("refs/heads/{name}");
+    let tag = format!("refs/tags/{name}");
+    let refs = ls_remote(url, &[branch.clone(), tag.clone(), format!("{tag}^{{}}")])?;
+
+    if let Some(commit) = find_commit(&refs, &branch) {
+        return Ok(Revision {
+            commit,
+            kind: RevisionKind::Branch(name.to_string()),
+        });
+    }
+    if let Some(commit) = find_commit(&refs, &tag) {
+        return Ok(Revision {
+            commit,
+            kind: RevisionKind::Tag(name.to_string()),
+        });
     }
 
-    let _ = fs::remove_dir_all(target);
+    if is_commit_hash(name) {
+        return Ok(Revision::commit(name));
+    }
+    let looks_short = name.len() >= 7 && name.chars().all(|c| c.is_ascii_hexdigit());
+    let hint = if looks_short {
+        " Commits need the full 40-character hash."
+    } else {
+        ""
+    };
+    Err(Error::VersionNotFound(format!(
+        "No branch, tag or commit \"{name}\" in {url}.{hint}"
+    )))
+}
 
-    let output = git_clone_output(&["clone", "--depth", "1", repo_url, &target_str]);
-
-    match output {
-        Ok(o) if o.status.success() => CloneResult {
-            success: true,
-            error: Some(format!(
-                "Could not find ref \"{git_ref}\", cloned default branch instead"
-            )),
-        },
-        Ok(o) => {
-            let stderr = stderr_string(&o);
-            let msg = if stderr.is_empty() {
-                "Failed to clone repository".to_string()
-            } else {
-                format!("Failed to clone repository: {stderr}")
-            };
-            CloneResult {
-                success: false,
-                error: Some(msg),
-            }
-        }
-        Err(e) => CloneResult {
-            success: false,
-            error: Some(format!("Failed to run git: {e}")),
-        },
+fn resolve_default_branch(url: &str) -> Result<Revision> {
+    let refs = ls_remote(url, &["HEAD".to_string()])?;
+    let branch = refs
+        .iter()
+        .find_map(|(_, value)| value.strip_prefix("ref: refs/heads/"));
+    let commit = refs
+        .iter()
+        .find(|(name, value)| name == "HEAD" && !value.starts_with("ref: "))
+        .map(|(_, commit)| commit.clone());
+    match (branch, commit) {
+        (Some(branch), Some(commit)) => Ok(Revision {
+            commit,
+            kind: RevisionKind::Branch(branch.to_string()),
+        }),
+        _ => Err(Error::VersionNotFound(format!(
+            "{url} has no default branch to check out"
+        ))),
     }
 }
 
-fn remove_git_dir(repo_path: &Path) {
+/// Shallow-clone exactly `revision` into `target`, leaving nothing behind on
+/// failure.
+pub fn checkout(url: &str, revision: &Revision, target: &Path) -> Result<()> {
+    let result = checkout_into(url, revision, target);
+    if result.is_err() {
+        let _ = fs::remove_dir_all(target);
+    }
+    result.map_err(|e| Error::CloneFailed(format!("Failed to clone {url} at {revision}: {e}")))
+}
+
+fn checkout_into(url: &str, revision: &Revision, target: &Path) -> Result<()> {
+    fs::create_dir_all(target)?;
+    git_in(target, &["init", "--quiet"])?;
+    git_in(target, &["remote", "add", "origin", url])?;
+    git_in(target, &["config", "remote.origin.tagOpt", "--no-tags"])?;
+    // Only this revision, so fetching more history later stays small too.
+    git_in(
+        target,
+        &["config", "remote.origin.fetch", &revision.refspec()],
+    )?;
+
+    let mut fetch = git_command();
+    authenticate(&mut fetch, url);
+    fetch
+        .arg("-C")
+        .arg(target)
+        .args(["fetch", "--quiet", "--depth", "1", "origin"]);
+    run(fetch)?;
+
+    match &revision.kind {
+        RevisionKind::Branch(name) => {
+            let upstream = format!("origin/{name}");
+            git_in(
+                target,
+                &["checkout", "--quiet", "-B", name, "--track", &upstream],
+            )?;
+        }
+        RevisionKind::Tag(_) | RevisionKind::Commit => {
+            git_in(
+                target,
+                &["checkout", "--quiet", "--detach", &revision.commit],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+pub fn remove_git_dir(repo_path: &Path) {
     let git_dir = repo_path.join(".git");
     if git_dir.exists() {
         let _ = fs::remove_dir_all(&git_dir);
     }
 }
 
-pub fn fetch_source(resolved: &ResolvedPackage) -> Result<FetchResult> {
-    let display_name = get_repo_display_name(&resolved.repo_url).ok_or_else(|| {
-        Error::Other(format!(
-            "Could not parse repository URL: {}",
-            resolved.repo_url
-        ))
-    })?;
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+    use std::path::PathBuf;
 
-    let repo_path = get_repo_path(&display_name, &resolved.version)?;
+    /// A throwaway repository served over `file://`, removed on drop.
+    pub struct TestRepo {
+        pub dir: PathBuf,
+    }
 
-    if repo_path.exists() {
-        let mut rel = get_repo_relative_path(&display_name, &resolved.version);
-        if let Some(ref dir) = resolved.repo_directory {
-            rel = format!("{rel}/{dir}");
+    impl TestRepo {
+        pub fn new(name: &str) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("opensrc-test-{}-{name}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(dir.join("origin")).unwrap();
+            let repo = Self { dir };
+            repo.git(&["init", "--quiet", "--initial-branch", "trunk"]);
+            repo
         }
-        return Ok(FetchResult {
-            package: resolved.name.clone(),
-            version: resolved.version.clone(),
-            path: rel,
-            success: true,
-            error: None,
-            registry: Some(resolved.registry),
-        });
+
+        pub fn url(&self) -> String {
+            format!("file://{}", self.dir.join("origin").display())
+        }
+
+        pub fn git(&self, args: &[&str]) -> String {
+            let identity = [
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "tag.gpgsign=false",
+            ];
+            let args: Vec<&str> = identity.iter().chain(args).copied().collect();
+            git_in(&self.dir.join("origin"), &args)
+                .unwrap()
+                .trim()
+                .to_string()
+        }
+
+        /// Write `content` to `path`, commit it and return the commit.
+        pub fn commit(&self, path: &str, content: &str) -> String {
+            let file = self.dir.join("origin").join(path);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, content).unwrap();
+            self.git(&["add", "."]);
+            self.git(&["commit", "--quiet", "-m", content]);
+            self.git(&["rev-parse", "HEAD"])
+        }
     }
 
-    if let Some(parent) = repo_path.parent() {
-        let _ = fs::create_dir_all(parent);
+    impl Drop for TestRepo {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
     }
-
-    let clone_url = authenticated_clone_url(&resolved.repo_url);
-    let clone = clone_at_tag(&clone_url, &repo_path, &resolved.version);
-
-    if !clone.success {
-        return Ok(FetchResult {
-            package: resolved.name.clone(),
-            version: resolved.version.clone(),
-            path: get_repo_relative_path(&display_name, &resolved.version),
-            success: false,
-            error: clone.error,
-            registry: Some(resolved.registry),
-        });
-    }
-
-    remove_git_dir(&repo_path);
-
-    let mut rel = get_repo_relative_path(&display_name, &resolved.version);
-    if let Some(ref dir) = resolved.repo_directory {
-        rel = format!("{rel}/{dir}");
-    }
-
-    Ok(FetchResult {
-        package: resolved.name.clone(),
-        version: resolved.version.clone(),
-        path: rel,
-        success: true,
-        error: clone.error,
-        registry: Some(resolved.registry),
-    })
 }
 
-pub fn fetch_repo_source(resolved: &ResolvedRepo) -> Result<FetchResult> {
-    let repo_path = get_repo_path(&resolved.display_name, &resolved.git_ref)?;
+#[cfg(test)]
+mod tests {
+    use super::test_support::TestRepo;
+    use super::*;
 
-    if repo_path.exists() {
-        return Ok(FetchResult {
-            package: resolved.display_name.clone(),
-            version: resolved.git_ref.clone(),
-            path: get_repo_relative_path(&resolved.display_name, &resolved.git_ref),
-            success: true,
-            error: None,
-            registry: None,
-        });
+    #[test]
+    fn default_branch_is_not_assumed_to_be_main() {
+        let repo = TestRepo::new("default-branch");
+        let commit = repo.commit("file", "one");
+        assert_eq!(
+            resolve_ref(&repo.url(), None).unwrap(),
+            Revision {
+                commit,
+                kind: RevisionKind::Branch("trunk".into())
+            }
+        );
     }
 
-    if let Some(parent) = repo_path.parent() {
-        let _ = fs::create_dir_all(parent);
+    #[test]
+    fn missing_ref_is_an_error() {
+        let repo = TestRepo::new("missing-ref");
+        repo.commit("file", "one");
+        let error = resolve_ref(&repo.url(), Some("no-such-branch")).unwrap_err();
+        assert!(error.to_string().contains("no-such-branch"), "{error}");
     }
 
-    let clone_url = authenticated_clone_url(&resolved.repo_url);
-    let clone = clone_at_ref(&clone_url, &repo_path, &resolved.git_ref);
-
-    if !clone.success {
-        return Ok(FetchResult {
-            package: resolved.display_name.clone(),
-            version: resolved.git_ref.clone(),
-            path: get_repo_relative_path(&resolved.display_name, &resolved.git_ref),
-            success: false,
-            error: clone.error,
-            registry: None,
-        });
+    #[test]
+    fn short_commit_error_asks_for_the_full_hash() {
+        let repo = TestRepo::new("short-commit");
+        let commit = repo.commit("file", "one");
+        let error = resolve_ref(&repo.url(), Some(&commit[..8])).unwrap_err();
+        assert!(error.to_string().contains("40-character"), "{error}");
     }
 
-    remove_git_dir(&repo_path);
+    #[test]
+    fn tags_resolve_to_their_commit_in_candidate_order() {
+        let repo = TestRepo::new("tags");
+        let old = repo.commit("file", "one");
+        repo.git(&["tag", "-a", "pkg@1.0.0", "-m", "annotated"]);
+        let new = repo.commit("file", "two");
+        repo.git(&["tag", "v1.0.0"]);
 
-    Ok(FetchResult {
-        package: resolved.display_name.clone(),
-        version: resolved.git_ref.clone(),
-        path: get_repo_relative_path(&resolved.display_name, &resolved.git_ref),
-        success: true,
-        error: clone.error,
-        registry: None,
-    })
+        let tags = resolve_tags(
+            &repo.url(),
+            &["pkg@1.0.0".into(), "pkg-1.0.0".into(), "v1.0.0".into()],
+        )
+        .unwrap();
+        let commits: Vec<_> = tags.iter().map(|t| t.commit.clone()).collect();
+        assert_eq!(commits, vec![old, new]);
+    }
+
+    #[test]
+    fn checks_out_an_older_commit_no_ref_points_at() {
+        let repo = TestRepo::new("old-commit");
+        let old = repo.commit("file", "one");
+        repo.commit("file", "two");
+        repo.commit("file", "three");
+
+        let target = repo.dir.join("clone");
+        checkout(&repo.url(), &Revision::commit(&old), &target).unwrap();
+        assert_eq!(fs::read_to_string(target.join("file")).unwrap(), "one");
+    }
+
+    #[test]
+    fn checks_out_a_branch_with_a_slash() {
+        let repo = TestRepo::new("slash-branch");
+        repo.commit("file", "one");
+        repo.git(&["checkout", "--quiet", "-b", "feature/x"]);
+        repo.commit("file", "feature");
+        repo.git(&["checkout", "--quiet", "trunk"]);
+
+        let revision = resolve_ref(&repo.url(), Some("feature/x")).unwrap();
+        let target = repo.dir.join("clone");
+        checkout(&repo.url(), &revision, &target).unwrap();
+        assert_eq!(fs::read_to_string(target.join("file")).unwrap(), "feature");
+    }
+
+    #[test]
+    fn failed_checkout_leaves_nothing_behind() {
+        let repo = TestRepo::new("failed-checkout");
+        repo.commit("file", "one");
+        let target = repo.dir.join("clone");
+        let missing = Revision::commit("1234567890123456789012345678901234567890");
+        assert!(checkout(&repo.url(), &missing, &target).is_err());
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn unreachable_repository_is_not_reported_as_a_missing_version() {
+        let error = resolve_tags("file:///nonexistent/opensrc", &["v1".into()]).unwrap_err();
+        assert!(matches!(error, Error::RepoUnreachable { .. }), "{error}");
+    }
 }

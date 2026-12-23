@@ -41,7 +41,47 @@ pub struct ResolvedPackage {
     pub version: String,
     pub repo_url: String,
     pub repo_directory: Option<String>,
-    pub git_tag: String,
+    /// The commit the registry recorded at publish time, when it has one.
+    pub commit: Option<String>,
+}
+
+impl ResolvedPackage {
+    /// Tags that name this exact release, most specific first. Tags carrying
+    /// the package name win because a monorepo's plain `v1.0.0` can belong to
+    /// a sibling package.
+    pub fn tag_candidates(&self) -> Vec<String> {
+        let version = &self.version;
+        let mut names = vec![self.name.as_str()];
+        if let Some((_, short)) = self.name.split_once('/') {
+            names.push(short);
+        }
+
+        let mut tags = Vec::new();
+        for name in names {
+            tags.extend([
+                format!("{name}@{version}"),
+                format!("{name}@v{version}"),
+                format!("{name}-v{version}"),
+                format!("{name}-{version}"),
+                format!("{name}/v{version}"),
+                format!("{name}/{version}"),
+            ]);
+            if self.registry == Registry::PyPI {
+                tags.push(format!("{name}=={version}"));
+            }
+        }
+        tags.extend(self.plain_tags());
+        tags
+    }
+
+    fn plain_tags(&self) -> [String; 2] {
+        [format!("v{}", self.version), self.version.clone()]
+    }
+
+    /// Whether `tag` leaves open which package in the repository it releases.
+    pub fn is_plain_tag(&self, tag: &str) -> bool {
+        self.plain_tags().iter().any(|plain| plain == tag)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -146,6 +186,10 @@ pub(crate) fn normalize_repo_url(url: &str) -> String {
         .next()
         .unwrap_or(url)
         .to_string()
+}
+
+pub(crate) fn is_commit_hash(value: &str) -> bool {
+    value.len() == 40 && value.chars().all(|c| c.is_ascii_hexdigit())
 }
 
 pub(crate) fn http_client() -> reqwest::blocking::Client {
@@ -253,6 +297,22 @@ pub fn detect_input_type(spec: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_tag_candidates_prefer_the_package_name() {
+        let pkg = ResolvedPackage {
+            registry: Registry::Npm,
+            name: "@effect/platform".into(),
+            version: "1.2.3".into(),
+            repo_url: String::new(),
+            repo_directory: None,
+            commit: None,
+        };
+        let tags = pkg.tag_candidates();
+        assert_eq!(tags[0], "@effect/platform@1.2.3");
+        assert!(tags.contains(&"platform@1.2.3".to_string()));
+        assert_eq!(tags[tags.len() - 2..], ["v1.2.3", "1.2.3"]);
+    }
 
     #[test]
     fn test_is_git_repo_url_github() {

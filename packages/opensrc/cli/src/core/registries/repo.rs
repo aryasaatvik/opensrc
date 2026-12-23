@@ -1,9 +1,5 @@
 use std::sync::LazyLock;
 
-use serde::Deserialize;
-
-use crate::core::error::{Error, Result};
-
 static RE_URL: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(r"^https?://(github\.com|gitlab\.com|bitbucket\.org)/").unwrap()
 });
@@ -23,11 +19,14 @@ pub struct RepoSpec {
     pub git_ref: Option<String>,
 }
 
-#[derive(Debug, Clone)]
-pub struct ResolvedRepo {
-    pub git_ref: String,
-    pub repo_url: String,
-    pub display_name: String,
+impl RepoSpec {
+    pub fn display_name(&self) -> String {
+        format!("{}/{}/{}", self.host, self.owner, self.repo)
+    }
+
+    pub fn url(&self) -> String {
+        format!("https://{}", self.display_name())
+    }
 }
 
 pub fn parse_repo_spec(spec: &str) -> Option<RepoSpec> {
@@ -156,189 +155,6 @@ pub fn is_repo_spec(spec: &str) -> bool {
     }
 
     false
-}
-
-#[derive(Deserialize)]
-struct GitHubApiResponse {
-    default_branch: String,
-}
-
-#[derive(Deserialize)]
-struct GitLabApiResponse {
-    default_branch: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct BitbucketMainBranch {
-    name: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct BitbucketApiResponse {
-    mainbranch: Option<BitbucketMainBranch>,
-}
-
-pub fn resolve_repo(spec: &RepoSpec) -> Result<ResolvedRepo> {
-    match spec.host.as_str() {
-        "github.com" => resolve_github(spec),
-        "gitlab.com" => resolve_gitlab(spec),
-        "bitbucket.org" => resolve_bitbucket(spec),
-        _ => Ok(ResolvedRepo {
-            git_ref: spec.git_ref.clone().unwrap_or_else(|| "main".to_string()),
-            repo_url: format!("https://{}/{}/{}", spec.host, spec.owner, spec.repo),
-            display_name: format!("{}/{}/{}", spec.host, spec.owner, spec.repo),
-        }),
-    }
-}
-
-fn resolve_github(spec: &RepoSpec) -> Result<ResolvedRepo> {
-    let url = format!("https://api.github.com/repos/{}/{}", spec.owner, spec.repo);
-
-    let client = super::http_client();
-    let mut req = client
-        .get(&url)
-        .header("Accept", "application/vnd.github.v3+json");
-
-    if let Some(token) = super::github_token() {
-        req = req.header("Authorization", format!("Bearer {token}"));
-    }
-
-    let resp = req.send()?;
-
-    if resp.status() == reqwest::StatusCode::NOT_FOUND {
-        let hint = if super::github_token().is_none() {
-            " If this is a private repo, set GITHUB_TOKEN."
-        } else {
-            " Your token may lack access to this repository."
-        };
-        return Err(Error::RepoNotFound(format!(
-            "Repository \"{}/{}\" not found on GitHub.{hint}",
-            spec.owner, spec.repo
-        )));
-    }
-    if resp.status() == reqwest::StatusCode::FORBIDDEN {
-        return Err(Error::RateLimitExceeded);
-    }
-    if !resp.status().is_success() {
-        return Err(Error::HttpStatus {
-            context: "repository info".to_string(),
-            status: resp.status().to_string(),
-        });
-    }
-
-    let data: GitHubApiResponse = resp.json()?;
-    let resolved_ref = spec.git_ref.clone().unwrap_or(data.default_branch);
-
-    Ok(ResolvedRepo {
-        git_ref: resolved_ref,
-        repo_url: format!("https://github.com/{}/{}", spec.owner, spec.repo),
-        display_name: format!("{}/{}/{}", spec.host, spec.owner, spec.repo),
-    })
-}
-
-fn resolve_gitlab(spec: &RepoSpec) -> Result<ResolvedRepo> {
-    let project_path = format!("{}/{}", spec.owner, spec.repo);
-    let encoded = urlencoding::encode(&project_path);
-    let url = format!("https://gitlab.com/api/v4/projects/{encoded}");
-
-    let client = super::http_client();
-    let mut req = client.get(&url);
-
-    if let Some(token) = super::gitlab_token() {
-        req = req.header("PRIVATE-TOKEN", &token);
-    }
-
-    let resp = req.send()?;
-
-    if resp.status() == reqwest::StatusCode::NOT_FOUND {
-        let hint = if super::gitlab_token().is_none() {
-            " If this is a private repo, set GITLAB_TOKEN."
-        } else {
-            " Your token may lack access to this repository."
-        };
-        return Err(Error::RepoNotFound(format!(
-            "Repository \"{}/{}\" not found on GitLab.{hint}",
-            spec.owner, spec.repo
-        )));
-    }
-    if !resp.status().is_success() {
-        return Err(Error::HttpStatus {
-            context: "repository info".to_string(),
-            status: resp.status().to_string(),
-        });
-    }
-
-    let data: GitLabApiResponse = resp.json()?;
-    let resolved_ref = spec
-        .git_ref
-        .clone()
-        .unwrap_or_else(|| data.default_branch.unwrap_or_else(|| "main".to_string()));
-
-    Ok(ResolvedRepo {
-        git_ref: resolved_ref,
-        repo_url: format!("https://gitlab.com/{}/{}", spec.owner, spec.repo),
-        display_name: format!("{}/{}/{}", spec.host, spec.owner, spec.repo),
-    })
-}
-
-fn resolve_bitbucket(spec: &RepoSpec) -> Result<ResolvedRepo> {
-    let url = format!(
-        "https://api.bitbucket.org/2.0/repositories/{}/{}",
-        spec.owner, spec.repo
-    );
-
-    let client = super::http_client();
-    let mut req = client.get(&url);
-
-    if let Some(token) = super::bitbucket_token() {
-        req = req.header("Authorization", format!("Bearer {token}"));
-    }
-
-    let resp = req.send()?;
-
-    if resp.status() == reqwest::StatusCode::NOT_FOUND {
-        let hint = if super::bitbucket_token().is_none() {
-            " If this is a private repo, set BITBUCKET_TOKEN."
-        } else {
-            " Your token may lack access to this repository."
-        };
-        return Err(Error::RepoNotFound(format!(
-            "Repository \"{}/{}\" not found on Bitbucket.{hint}",
-            spec.owner, spec.repo
-        )));
-    }
-    if resp.status() == reqwest::StatusCode::UNAUTHORIZED
-        || resp.status() == reqwest::StatusCode::FORBIDDEN
-    {
-        let hint = if super::bitbucket_token().is_none() {
-            " If this is a private repo, set BITBUCKET_TOKEN."
-        } else {
-            " Your token may lack access to this repository."
-        };
-        return Err(Error::AccessDenied(format!(
-            "Access denied to Bitbucket repository \"{}/{}\".{hint}",
-            spec.owner, spec.repo
-        )));
-    }
-    if !resp.status().is_success() {
-        return Err(Error::HttpStatus {
-            context: "repository info".to_string(),
-            status: resp.status().to_string(),
-        });
-    }
-
-    let data: BitbucketApiResponse = resp.json()?;
-    let resolved_ref = spec.git_ref.clone().unwrap_or_else(|| {
-        data.mainbranch
-            .and_then(|b| b.name)
-            .unwrap_or_else(|| "main".to_string())
-    });
-
-    Ok(ResolvedRepo {
-        git_ref: resolved_ref,
-        repo_url: format!("https://bitbucket.org/{}/{}", spec.owner, spec.repo),
-        display_name: format!("{}/{}/{}", spec.host, spec.owner, spec.repo),
-    })
 }
 
 #[cfg(test)]

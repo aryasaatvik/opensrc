@@ -1,3 +1,6 @@
+use std::io::Write;
+use std::process::{Command, Stdio};
+
 use serde::Deserialize;
 
 use crate::core::error::{Error, Result};
@@ -24,6 +27,18 @@ struct CrateResponse {
 #[allow(dead_code)]
 struct CrateVersionResponse {
     version: serde_json::Value,
+}
+
+/// What `cargo publish` records about the commit a crate was packaged from.
+#[derive(Deserialize)]
+struct CargoVcsInfo {
+    git: CargoVcsGit,
+    path_in_vcs: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CargoVcsGit {
+    sha1: String,
 }
 
 pub fn parse_crates_spec(spec: &str) -> (String, Option<String>) {
@@ -88,6 +103,33 @@ fn verify_crate_version(name: &str, version: &str) -> Result<()> {
     Ok(())
 }
 
+/// Read `.cargo_vcs_info.json` out of the published crate. Crates packaged
+/// outside git have none, and those are resolved by tag instead.
+fn fetch_vcs_info(name: &str, version: &str) -> Option<CargoVcsInfo> {
+    let url = format!("https://static.crates.io/crates/{name}/{name}-{version}.crate");
+    let archive = super::http_client()
+        .get(&url)
+        .send()
+        .ok()?
+        .error_for_status()
+        .ok()?
+        .bytes()
+        .ok()?;
+
+    let mut tar = Command::new("tar")
+        .args(["-xzOf", "-"])
+        .arg(format!("{name}-{version}/.cargo_vcs_info.json"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    // tar may stop reading once it has the file, so a broken pipe is expected.
+    let _ = tar.stdin.take()?.write_all(&archive);
+    let output = tar.wait_with_output().ok()?;
+    serde_json::from_slice(&output.stdout).ok()
+}
+
 use super::{is_git_repo_url, normalize_repo_url};
 
 fn extract_repo_url(krate: &CrateInfo) -> Option<String> {
@@ -122,15 +164,20 @@ pub fn resolve_crate(name: &str, version: Option<&str>) -> Result<ResolvedPackag
         ))
     })?;
 
-    let git_tag = format!("v{resolved_version}");
+    let vcs = fetch_vcs_info(name, &resolved_version);
 
     Ok(ResolvedPackage {
         registry: Registry::Crates,
         name: name.to_string(),
         version: resolved_version,
         repo_url,
-        repo_directory: None,
-        git_tag,
+        repo_directory: vcs
+            .as_ref()
+            .and_then(|vcs| vcs.path_in_vcs.clone())
+            .filter(|path| !path.is_empty()),
+        commit: vcs
+            .map(|vcs| vcs.git.sha1)
+            .filter(|sha| super::is_commit_hash(sha)),
     })
 }
 

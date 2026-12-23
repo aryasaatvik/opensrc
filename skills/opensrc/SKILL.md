@@ -6,7 +6,7 @@ allowed-tools: Bash(opensrc:*)
 
 # Source Code Fetching with opensrc
 
-Fetches dependency source code so agents can read implementations, not just types. Clones repositories at the correct version tag and caches them globally at `~/.opensrc/`.
+Fetches dependency source code so agents can read implementations, not just types. Clones repositories at the exact version and caches them globally at `~/.opensrc/`.
 
 ## Core Pattern
 
@@ -46,7 +46,9 @@ For npm packages, opensrc auto-detects the installed version from lockfiles (`pa
 opensrc path zod --cwd /path/to/project
 ```
 
-For PyPI and crates.io, explicit versions or latest are used. For repos, use `@ref` or `#ref` to pin a branch, tag, or commit.
+For PyPI and crates.io, explicit versions or latest are used. For repos, use `@ref` or `#ref` to pin a branch, tag, or full 40-character commit.
+
+The source is always the version you asked for. If it can't be found, the command fails and says why. Pass the right ref yourself (`opensrc path owner/repo@<ref>`) if you know it.
 
 ## Managing the Cache
 
