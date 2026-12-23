@@ -20,8 +20,9 @@ pub struct RepoSpec {
 }
 
 impl RepoSpec {
+    /// Lowercase, because hosts treat these names as case-insensitive.
     pub fn display_name(&self) -> String {
-        format!("{}/{}/{}", self.host, self.owner, self.repo)
+        format!("{}/{}/{}", self.host, self.owner, self.repo).to_lowercase()
     }
 
     pub fn url(&self) -> String {

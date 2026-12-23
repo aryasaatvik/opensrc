@@ -1,12 +1,17 @@
-use crate::core::cache::{get_absolute_path, list_sources};
+use crate::core::cache::Cache;
 use crate::core::error::Result;
 use crate::core::registries::Registry;
 
 pub fn run(json: bool) -> Result<()> {
-    let (packages, repos) = list_sources()?;
-    let total = packages.len() + repos.len();
+    let cache = Cache::open()?;
+    let index = cache.index()?;
 
-    if total == 0 {
+    if json {
+        println!("{}", serde_json::to_string_pretty(&index)?);
+        return Ok(());
+    }
+
+    if index.is_empty() {
         println!("No sources cached yet.");
         println!("\nUse `opensrc fetch <package>` to cache source code for a package.");
         println!("Use `opensrc fetch <owner>/<repo>` to cache a GitHub repository.");
@@ -17,12 +22,7 @@ pub fn run(json: bool) -> Result<()> {
         return Ok(());
     }
 
-    if json {
-        let index = crate::core::cache::read_sources()?;
-        println!("{}", serde_json::to_string_pretty(&index)?);
-        return Ok(());
-    }
-
+    let (packages, repos) = (index.packages, index.repos);
     let registries = [Registry::Npm, Registry::PyPI, Registry::Crates];
     let mut displayed_packages = false;
 
@@ -45,7 +45,7 @@ pub fn run(json: bool) -> Result<()> {
         for pkg in &pkgs {
             let date = format_date(&pkg.fetched_at);
             println!("  {}@{}", pkg.name, pkg.version);
-            println!("    Path: {}", get_absolute_path(&pkg.path)?.display());
+            println!("    Path: {}", cache.absolute(&pkg.path).display());
             println!("    Fetched: {date}");
             println!();
         }
@@ -60,7 +60,7 @@ pub fn run(json: bool) -> Result<()> {
         for repo in &repos {
             let date = format_date(&repo.fetched_at);
             println!("  {}@{}", repo.name, repo.version);
-            println!("    Path: {}", get_absolute_path(&repo.path)?.display());
+            println!("    Path: {}", cache.absolute(&repo.path).display());
             println!("    Fetched: {date}");
             println!();
         }

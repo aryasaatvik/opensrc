@@ -62,7 +62,8 @@ opensrc list --json   # JSON output
 ### Remove cached sources
 
 ```bash
-opensrc remove zod
+opensrc remove zod          # every cached version
+opensrc remove zod@3.22.0   # just this one
 opensrc remove vercel/next.js
 opensrc rm pypi:requests
 ```
@@ -94,10 +95,12 @@ opensrc clean --crates   # only crates.io packages
 1. Resolves the package to a git repository URL via registry APIs
 2. Detects the installed version from lockfiles (npm only) or uses latest
 3. Shallow-clones the repo at the commit the registry recorded for that release, or at a tag that names it
-4. Caches in `~/.opensrc/repos/<host>/<owner>/<repo>/<version>/`
+4. Caches in `~/.opensrc/repos/<host>/<owner>/<repo>/<commit or branch>/`, keeping the Git data
 5. Tracks metadata in `~/.opensrc/sources.json`
 
 If neither the recorded commit nor a matching tag exists, `opensrc` stops with an error. It never substitutes another version or the default branch. The same goes for `owner/repo@ref`.
+
+Versions are kept side by side, and packages released from the same commit share one clone. A fetch only appears in the cache once it is complete, so it is safe to interrupt one or to run several at once.
 
 The `OPENSRC_HOME` environment variable overrides the default cache location.
 

@@ -255,11 +255,9 @@ fn checkout_into(url: &str, revision: &Revision, target: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn remove_git_dir(repo_path: &Path) {
-    let git_dir = repo_path.join(".git");
-    if git_dir.exists() {
-        let _ = fs::remove_dir_all(&git_dir);
-    }
+/// The commit a checkout is currently on.
+pub fn head(checkout: &Path) -> Result<String> {
+    Ok(git_in(checkout, &["rev-parse", "HEAD"])?.trim().to_string())
 }
 
 #[cfg(test)]
@@ -398,6 +396,37 @@ mod tests {
         let target = repo.dir.join("clone");
         checkout(&repo.url(), &revision, &target).unwrap();
         assert_eq!(fs::read_to_string(target.join("file")).unwrap(), "feature");
+    }
+
+    #[test]
+    fn a_branch_checkout_can_be_updated() {
+        let repo = TestRepo::new("update-branch");
+        repo.commit("file", "one");
+        let target = repo.dir.join("clone");
+        let revision = resolve_ref(&repo.url(), None).unwrap();
+        checkout(&repo.url(), &revision, &target).unwrap();
+
+        repo.commit("file", "two");
+        let latest = repo.commit("file", "three");
+        git_in(&target, &["pull", "--quiet", "--ff-only"]).unwrap();
+        assert_eq!(head(&target).unwrap(), latest);
+    }
+
+    #[test]
+    fn a_pinned_checkout_can_fetch_its_history() {
+        let repo = TestRepo::new("deepen");
+        repo.commit("file", "one");
+        repo.commit("file", "two");
+        let pinned = repo.commit("file", "three");
+        repo.commit("file", "four");
+        let target = repo.dir.join("clone");
+        checkout(&repo.url(), &Revision::commit(&pinned), &target).unwrap();
+
+        let count = || git_in(&target, &["rev-list", "--count", "HEAD"]).unwrap();
+        assert_eq!(count().trim(), "1");
+        git_in(&target, &["fetch", "--quiet", "--unshallow"]).unwrap();
+        assert_eq!(count().trim(), "3");
+        assert_eq!(head(&target).unwrap(), pinned);
     }
 
     #[test]

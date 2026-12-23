@@ -1,89 +1,35 @@
-use crate::core::cache::{
-    get_package_info, list_sources, remove_package_source, remove_repo_source, write_sources,
-};
+use crate::core::cache::{Cache, Removed};
 use crate::core::error::{Error, Result};
 use crate::core::registries::repo::{is_repo_spec, parse_repo_spec};
-use crate::core::registries::{detect_registry, Registry};
+use crate::core::registries::{parse_package_spec, PackageSpec, Registry};
 
 pub fn run(items: &[String]) -> Result<()> {
-    let mut removed = 0u32;
-    let mut not_found = 0u32;
+    let cache = Cache::open()?;
+    let mut count = 0usize;
+    let mut not_found = 0usize;
     let mut had_errors = false;
 
-    let mut removed_packages: Vec<(String, Registry)> = Vec::new();
-    let mut removed_repos: Vec<String> = Vec::new();
-
     for item in items {
-        let is_repo = is_repo_spec(item) || (item.contains('/') && !item.contains(':'));
-
-        if is_repo {
-            let display_name = match parse_repo_spec(item) {
-                Some(spec) => format!("{}/{}/{}", spec.host, spec.owner, spec.repo),
-                None => {
-                    println!("  ✗ Could not parse repo spec: {item}");
-                    had_errors = true;
-                    continue;
-                }
-            };
-
-            match remove_repo_source(&display_name, None) {
-                Ok(true) => {
-                    println!("  ✓ Removed {display_name}");
-                    removed += 1;
-                    removed_repos.push(display_name);
-                }
-                Ok(false) => {
-                    println!("  ⚠ {item} not found");
-                    not_found += 1;
-                }
-                Err(e) => {
-                    println!("  ✗ Error removing {item}: {e}");
-                    had_errors = true;
-                }
-            }
-        } else {
-            let detected = detect_registry(item);
-            let clean = &detected.clean_spec;
-            let mut registry = detected.registry;
-
-            let mut pkg_info = get_package_info(clean, registry)?;
-
-            if pkg_info.is_none() {
-                let registries = [Registry::Npm, Registry::PyPI, Registry::Crates];
-                for reg in &registries {
-                    if *reg != registry {
-                        if let Some(info) = get_package_info(clean, *reg)? {
-                            pkg_info = Some(info);
-                            registry = *reg;
-                            break;
-                        }
-                    }
-                }
-            }
-
-            if pkg_info.is_none() {
-                println!("  ⚠ {clean} not found");
+        match remove(&cache, item) {
+            Ok(removed) if removed.packages.is_empty() && removed.repos.is_empty() => {
+                println!("  ⚠ {item} not found");
                 not_found += 1;
-                continue;
             }
-
-            match remove_package_source(clean, registry) {
-                Ok((true, repo_removed)) => {
-                    println!("  ✓ Removed {clean} ({registry})");
-                    if repo_removed {
-                        println!("    → Also removed repo (no other packages use it)");
-                    }
-                    removed += 1;
-                    removed_packages.push((clean.clone(), registry));
+            Ok(removed) => {
+                for p in &removed.packages {
+                    println!("  ✓ Removed {}@{} ({})", p.name, p.version, p.registry);
                 }
-                Ok((false, _)) => {
-                    println!("  ✗ Failed to remove {clean}");
-                    had_errors = true;
+                for r in &removed.repos {
+                    println!("  ✓ Removed {}@{}", r.name, r.version);
                 }
-                Err(e) => {
-                    println!("  ✗ Error removing {clean}: {e}");
-                    had_errors = true;
+                if removed.checkouts.is_empty() {
+                    println!("    → Source kept, because another entry uses it");
                 }
+                count += removed.packages.len() + removed.repos.len();
+            }
+            Err(e) => {
+                println!("  ✗ Error removing {item}: {e}");
+                had_errors = true;
             }
         }
     }
@@ -93,31 +39,47 @@ pub fn run(items: &[String]) -> Result<()> {
     } else {
         String::new()
     };
-    println!("\nRemoved {removed} source(s){nf_msg}");
-
-    if removed > 0 {
-        let (packages, repos) = list_sources()?;
-
-        let remaining_packages: Vec<_> = packages
-            .into_iter()
-            .filter(|p| {
-                !removed_packages
-                    .iter()
-                    .any(|(name, reg)| p.name == *name && p.registry == *reg)
-            })
-            .collect();
-
-        let remaining_repos: Vec<_> = repos
-            .into_iter()
-            .filter(|r| !removed_repos.contains(&r.name))
-            .collect();
-
-        write_sources(remaining_packages, remaining_repos)?;
-    }
+    println!("\nRemoved {count} source(s){nf_msg}");
 
     if had_errors {
         return Err(Error::Other("Some items could not be removed".to_string()));
     }
-
     Ok(())
+}
+
+/// Remove one version, or every version when the item names none.
+fn remove(cache: &Cache, item: &str) -> Result<Removed> {
+    if is_repo_spec(item) {
+        let spec = parse_repo_spec(item).ok_or_else(|| Error::InvalidRepoSpec(item.to_string()))?;
+        let name = spec.display_name();
+        return cache.remove(
+            |_| false,
+            |r| r.name == name && spec.git_ref.as_ref().is_none_or(|v| r.version == *v),
+        );
+    }
+
+    let PackageSpec {
+        registry,
+        name,
+        version,
+    } = parse_package_spec(item);
+    let index = cache.index()?;
+    // An unprefixed name means npm, but falls back to wherever it is cached.
+    let registry = [registry, Registry::Npm, Registry::PyPI, Registry::Crates]
+        .into_iter()
+        .find(|r| {
+            index
+                .packages
+                .iter()
+                .any(|p| p.registry == *r && p.name == name)
+        })
+        .unwrap_or(registry);
+    cache.remove(
+        |p| {
+            p.registry == registry
+                && p.name == name
+                && version.as_ref().is_none_or(|v| p.version == *v)
+        },
+        |_| false,
+    )
 }

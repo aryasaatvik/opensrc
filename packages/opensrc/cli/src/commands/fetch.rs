@@ -1,15 +1,17 @@
+use crate::core::cache::Cache;
 use crate::core::error::{Error, Result};
 use crate::core::fetcher::ensure_cached;
 
 pub fn run(specs: &[String], cwd: Option<&str>, quiet: bool) -> Result<()> {
     let cwd = cwd.unwrap_or(".");
+    let cache = Cache::open()?;
 
     let mut fetched = 0u32;
     let mut cached = 0u32;
     let mut had_errors = false;
 
     for spec in specs {
-        match ensure_cached(spec, cwd, !quiet) {
+        match ensure_cached(&cache, spec, cwd, !quiet) {
             Ok(outcome) => {
                 if outcome.from_cache {
                     cached += 1;

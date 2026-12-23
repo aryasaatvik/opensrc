@@ -7,7 +7,7 @@ opensrc resolves packages from their registry, clones the source repository at e
 ```
 rg "parse" $(opensrc path zod)
 → resolves npm registry → finds GitHub repo + release commit
-→ shallow clone → cached at ~/.opensrc/repos/github.com/colinhacks/zod/v3.24.1/
+→ shallow clone → cached at ~/.opensrc/repos/github.com/colinhacks/zod/<commit>/
 → prints path to stdout → rg searches the source
 ```
 
@@ -19,7 +19,7 @@ When you run `opensrc path zod`, the following happens:
 2. **Repository detection** — extracts the `repository` field from `package.json` to find the source repo URL
 3. **Exact revision** — finds the commit that release was built from (see below)
 4. **Shallow clone** — fetches only that commit for a fast, minimal checkout
-5. **Cache storage** — stores the result in `~/.opensrc/repos/github.com/colinhacks/zod/v3.24.1/`
+5. **Cache storage** — moves the finished clone to `~/.opensrc/repos/github.com/colinhacks/zod/<commit>/`
 6. **Path output** — prints the absolute path to stdout (progress goes to stderr so subshells work)
 
 On subsequent runs, steps 1-4 are skipped and the cached path is returned instantly.
@@ -55,12 +55,17 @@ All source code is cached in `~/.opensrc/`:
 │   └── github.com/
 │       ├── colinhacks/
 │       │   └── zod/
-│       │       └── v3.24.1/
+│       │       ├── 50606616c0d291caf3210a7521da51271b918333/
+│       │       └── 79d4d80e3b47f04752c5c281077b53f889551441/
 │       └── vercel/
 │           └── ai/
 │               └── main/
 └── sources.json
 ```
+
+Releases, tags and commits are stored by commit, and branches by name. Versions sit side by side, packages released from the same commit share one clone, and packages that only share a version number never do.
+
+Clones keep their Git data, so `git log`, `git fetch --deepen 100` and, on a branch, `git pull` all work. Fetches are prepared in `~/.opensrc/tmp/` and moved into place when complete, so an interrupted fetch never leaves a partial copy.
 
 The `OPENSRC_HOME` environment variable overrides the default cache location.
 
@@ -73,9 +78,9 @@ The `OPENSRC_HOME` environment variable overrides the default cache location.
   "packages": [
     {
       "name": "zod",
-      "version": "3.24.1",
+      "version": "3.25.76",
       "registry": "npm",
-      "path": "repos/github.com/colinhacks/zod/v3.24.1",
+      "path": "repos/github.com/colinhacks/zod/50606616c0d291caf3210a7521da51271b918333",
       "fetchedAt": "2025-01-15T10:30:00Z"
     }
   ],

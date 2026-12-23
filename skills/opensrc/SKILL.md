@@ -50,6 +50,18 @@ For PyPI and crates.io, explicit versions or latest are used. For repos, use `@r
 
 The source is always the version you asked for. If it can't be found, the command fails and says why. Pass the right ref yourself (`opensrc path owner/repo@<ref>`) if you know it.
 
+## Using Git
+
+Clones are shallow but keep their Git data. `opensrc path` can print a directory inside the repo, and Git commands work from there too.
+
+```bash
+git -C $(opensrc path zod) log -1                    # which commit is this?
+git -C $(opensrc path zod) fetch --deepen 100        # get more history
+git -C $(opensrc path owner/repo) pull --ff-only     # update a branch
+```
+
+A cached branch is not updated automatically. For the default branch, `opensrc path owner/repo` prints a note when the copy is behind.
+
 ## Managing the Cache
 
 Source is cached globally at `~/.opensrc/` (override with `OPENSRC_HOME`).
@@ -58,7 +70,8 @@ Source is cached globally at `~/.opensrc/` (override with `OPENSRC_HOME`).
 opensrc list                     # show all cached sources
 opensrc list --json              # JSON output
 
-opensrc remove zod               # remove a package
+opensrc remove zod               # remove every cached version
+opensrc remove zod@3.22.0        # remove one version
 opensrc remove facebook/react    # remove a repo
 
 opensrc clean                    # remove everything
