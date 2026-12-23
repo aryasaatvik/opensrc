@@ -6,6 +6,7 @@ pub fn run(
     clean_packages_flag: bool,
     clean_repos_flag: bool,
     registry: Option<Registry>,
+    force: bool,
 ) -> Result<()> {
     let clean_packages = clean_packages_flag || !clean_repos_flag;
     let clean_repos = clean_repos_flag || (!clean_packages_flag && registry.is_none());
@@ -13,6 +14,7 @@ pub fn run(
     let removed = Cache::open()?.remove(
         |p| clean_packages && registry.is_none_or(|r| p.registry == r),
         |_| clean_repos,
+        force,
     )?;
     let (packages, repos) = (removed.packages.len(), removed.repos.len());
 
@@ -34,6 +36,7 @@ pub fn run(
         }
     }
 
+    super::print_kept(&removed);
     println!("\nCleaned {} source(s)", packages + repos);
     Ok(())
 }

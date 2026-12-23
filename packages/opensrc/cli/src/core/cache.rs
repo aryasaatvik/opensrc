@@ -5,10 +5,11 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::LazyLock;
 use std::time::{Duration, SystemTime};
 
+use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 
 use super::error::{Error, Result};
-use super::git::{Revision, RevisionKind};
+use super::git::{self, Revision, RevisionKind};
 use super::registries::Registry;
 
 static RE_URL_REPO: LazyLock<regex::Regex> = LazyLock::new(|| {
@@ -27,6 +28,9 @@ const LOCK_FILE: &str = ".lock";
 /// `repos/<host>/<owner>/<repo>/<revision>`
 const CHECKOUT_DEPTH: usize = 5;
 
+/// A clone is removed once nothing has asked for it for this long.
+const MAX_UNUSED: TimeDelta = TimeDelta::days(30);
+
 /// An interrupted fetch leaves its staging directory behind. Anything this old
 /// cannot belong to a fetch that is still running.
 const STAGING_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
@@ -40,6 +44,13 @@ pub struct PackageEntry {
     pub path: String,
     #[serde(rename = "fetchedAt")]
     pub fetched_at: String,
+    /// Absent until the first request after the fetch.
+    #[serde(
+        rename = "lastUsedAt",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub last_used_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -49,6 +60,13 @@ pub struct RepoEntry {
     pub path: String,
     #[serde(rename = "fetchedAt")]
     pub fetched_at: String,
+    /// Absent until the first request after the fetch.
+    #[serde(
+        rename = "lastUsedAt",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub last_used_at: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -91,15 +109,52 @@ impl SourcesIndex {
         self.repos.push(entry);
     }
 
+    /// Every entry's path, with when it was last asked for.
+    fn uses(&self) -> impl Iterator<Item = (&str, Option<DateTime<Utc>>)> {
+        let packages = self.packages.iter().map(|p| {
+            let used = last_used(&p.fetched_at, p.last_used_at.as_deref());
+            (p.path.as_str(), used)
+        });
+        let repos = self.repos.iter().map(|r| {
+            let used = last_used(&r.fetched_at, r.last_used_at.as_deref());
+            (r.path.as_str(), used)
+        });
+        packages.chain(repos)
+    }
+
+    /// Checkouts that none of their entries has been asked for lately. One
+    /// without a readable date never expires.
+    fn expired(&self, now: DateTime<Utc>) -> BTreeSet<String> {
+        let mut expired = BTreeSet::new();
+        let mut in_use = BTreeSet::new();
+        for (path, used) in self.uses() {
+            let Some(checkout) = checkout_of(path) else {
+                continue;
+            };
+            if used.is_some_and(|used| now - used > MAX_UNUSED) {
+                expired.insert(checkout);
+            } else {
+                in_use.insert(checkout);
+            }
+        }
+        &expired - &in_use
+    }
+
     /// Every checkout an entry still points into.
     fn checkouts(&self) -> BTreeSet<String> {
-        let packages = self.packages.iter().map(|p| &p.path);
-        let repos = self.repos.iter().map(|r| &r.path);
-        packages
-            .chain(repos)
-            .filter_map(|p| checkout_of(p))
-            .collect()
+        self.uses().filter_map(|(p, _)| checkout_of(p)).collect()
     }
+}
+
+fn last_used(fetched_at: &str, last_used_at: Option<&str>) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(last_used_at.unwrap_or(fetched_at))
+        .ok()
+        .map(|date| date.to_utc())
+}
+
+/// When a source is due for removal if nothing asks for it again.
+pub fn expires_at(fetched_at: &str, last_used_at: Option<&str>) -> Option<DateTime<Utc>> {
+    last_used(fetched_at, last_used_at).map(|used| used + MAX_UNUSED)
 }
 
 pub enum SourceEntry {
@@ -113,6 +168,20 @@ pub struct Removed {
     pub repos: Vec<RepoEntry>,
     /// Checkouts deleted from disk, relative to the cache root.
     pub checkouts: Vec<String>,
+    /// Checkouts that matched but were left alone, because they hold local
+    /// work or could not be checked for it.
+    pub kept: Vec<PathBuf>,
+}
+
+impl Removed {
+    pub fn names(&self) -> Vec<String> {
+        let packages = self.packages.iter().map(|p| (&p.name, &p.version));
+        let repos = self.repos.iter().map(|r| (&r.name, &r.version));
+        packages
+            .chain(repos)
+            .map(|(name, version)| format!("{name}@{version}"))
+            .collect()
+    }
 }
 
 /// The checkout an entry's path lies in. `None` for a path that is not inside
@@ -166,8 +235,9 @@ pub struct Cache {
     root: PathBuf,
 }
 
-/// A directory being filled by a fetch. It is moved into place only once
-/// complete, and deleted if it never gets that far.
+/// A directory outside the visible cache, deleted when dropped. A fetch fills
+/// one and moves it into place once complete. Removal moves a checkout into one
+/// so that the slow deletion happens after the index is unlocked.
 pub struct Staging {
     path: PathBuf,
 }
@@ -253,12 +323,15 @@ impl Cache {
 
     /// Reserve a new directory to fetch into.
     pub fn stage(&self) -> Result<Staging> {
+        remove_abandoned(&self.root.join(STAGING_DIR), STAGING_MAX_AGE);
+        self.reserve()
+    }
+
+    fn reserve(&self) -> Result<Staging> {
         static NEXT: AtomicU32 = AtomicU32::new(0);
 
         let dir = self.root.join(STAGING_DIR);
         fs::create_dir_all(&dir)?;
-        remove_abandoned(&dir, STAGING_MAX_AGE);
-
         let path = dir.join(format!(
             "{}-{}",
             std::process::id(),
@@ -298,42 +371,156 @@ impl Cache {
         })
     }
 
+    /// Restart the removal timer of everything stored at `path`.
+    pub fn mark_used(&self, path: &str) -> Result<()> {
+        self.update(|index| {
+            let now = Some(now_iso());
+            for package in index.packages.iter_mut().filter(|p| p.path == path) {
+                package.last_used_at.clone_from(&now);
+            }
+            for repo in index.repos.iter_mut().filter(|r| r.path == path) {
+                repo.last_used_at.clone_from(&now);
+            }
+            Ok(())
+        })
+    }
+
     /// Remove the matching entries, and every checkout nothing else uses.
+    /// Entries whose checkout holds local work stay, unless `force` is set.
     pub fn remove(
         &self,
         package: impl Fn(&PackageEntry) -> bool,
         repo: impl Fn(&RepoEntry) -> bool,
+        force: bool,
     ) -> Result<Removed> {
-        self.update(|index| {
+        self.remove_selected(force, |_| (package, repo))
+    }
+
+    /// Remove checkouts nothing has asked for in a while.
+    pub fn remove_expired(&self) -> Result<Removed> {
+        self.remove_expired_at(Utc::now())
+    }
+
+    fn remove_expired_at(&self, now: DateTime<Utc>) -> Result<Removed> {
+        // Usually there is nothing to do, and no reason to take the lock.
+        if self.index()?.expired(now).is_empty() {
+            return Ok(Removed::default());
+        }
+        self.remove_selected(false, |index| {
+            // Decided again under the lock: one may just have been used.
+            let expired = index.expired(now);
+            let is_expired =
+                move |path: &str| checkout_of(path).is_some_and(|c| expired.contains(&c));
+            let is_expired_repo = is_expired.clone();
+            (
+                move |p: &PackageEntry| is_expired(&p.path),
+                move |r: &RepoEntry| is_expired_repo(&r.path),
+            )
+        })
+    }
+
+    fn remove_selected<P, R>(
+        &self,
+        force: bool,
+        select: impl FnOnce(&SourcesIndex) -> (P, R),
+    ) -> Result<Removed>
+    where
+        P: Fn(&PackageEntry) -> bool,
+        R: Fn(&RepoEntry) -> bool,
+    {
+        let mut discarded = Vec::new();
+        let removed = self.update(|index| {
+            let (package, repo) = select(index);
             let before = index.checkouts();
             let mut removed = Removed {
                 packages: index.packages.extract_if(.., |p| package(p)).collect(),
                 repos: index.repos.extract_if(.., |r| repo(r)).collect(),
-                checkouts: Vec::new(),
+                ..Removed::default()
             };
-            for checkout in before.difference(&index.checkouts()) {
-                if self.delete_checkout(checkout)? {
-                    removed.checkouts.push(checkout.clone());
+
+            let mut kept = BTreeSet::new();
+            for checkout in &before - &index.checkouts() {
+                let path = self.absolute(&checkout);
+                if !path.exists() {
+                    continue;
                 }
+                if !force && git::has_local_work(&path).unwrap_or(true) {
+                    kept.insert(checkout);
+                    removed.kept.push(path);
+                    continue;
+                }
+                discarded.push(self.discard(&path)?);
+                removed.checkouts.push(checkout);
             }
+
+            let is_kept = |path: &str| checkout_of(path).is_some_and(|c| kept.contains(&c));
+            index
+                .packages
+                .extend(removed.packages.extract_if(.., |p| is_kept(&p.path)));
+            index
+                .repos
+                .extend(removed.repos.extract_if(.., |r| is_kept(&r.path)));
             Ok(removed)
+        })?;
+        drop(discarded);
+        Ok(removed)
+    }
+
+    fn checkout_containing(&self, path: &Path) -> Result<String> {
+        path.strip_prefix(&self.root)
+            .ok()
+            .and_then(Path::to_str)
+            .and_then(checkout_of)
+            .ok_or_else(|| Error::Other(format!("{} is not in the cache", path.display())))
+    }
+
+    /// The name of the repository a cached path belongs to.
+    pub fn repo_name(&self, path: &Path) -> Result<String> {
+        let checkout = self.checkout_containing(path)?;
+        Ok(checkout.split('/').nth(3).unwrap_or_default().to_string())
+    }
+
+    /// Hand the checkout containing `path` over to the user by moving it to
+    /// `target`, and forget it.
+    pub fn move_out(&self, path: &Path, target: &Path) -> Result<()> {
+        let checkout = self.checkout_containing(path)?;
+        self.update(|index| {
+            // Checked here because rename replaces an empty directory.
+            if target.exists() {
+                return Err(Error::Other(format!("{} already exists", target.display())));
+            }
+            let source = self.absolute(&checkout);
+            fs::rename(&source, target).map_err(|e| {
+                Error::Other(format!(
+                    "Could not move {} to {}: {e}",
+                    source.display(),
+                    target.display()
+                ))
+            })?;
+            remove_empty_parents(&source);
+            let moved = |path: &str| checkout_of(path).as_deref() == Some(checkout.as_str());
+            index.packages.retain(|p| !moved(&p.path));
+            index.repos.retain(|r| !moved(&r.path));
+            Ok(())
         })
     }
 
-    fn delete_checkout(&self, checkout: &str) -> Result<bool> {
-        let path = self.absolute(checkout);
-        if !path.exists() {
-            return Ok(false);
+    /// Take a checkout out of the cache. It is deleted when the result drops.
+    fn discard(&self, checkout: &Path) -> Result<Staging> {
+        let staging = self.reserve()?;
+        fs::rename(checkout, staging.path())?;
+        remove_empty_parents(checkout);
+        Ok(staging)
+    }
+}
+
+/// Drop the repo, owner and host directories once they are empty. remove_dir
+/// refuses to delete anything that is not.
+fn remove_empty_parents(checkout: &Path) {
+    for parent in checkout.ancestors().skip(1).take(CHECKOUT_DEPTH - 2) {
+        if fs::remove_dir(parent).is_err() {
+            break;
         }
-        fs::remove_dir_all(&path)?;
-        // Drop the repo, owner and host directories once they are empty.
-        // remove_dir refuses to delete anything that is not.
-        for parent in path.ancestors().skip(1).take(CHECKOUT_DEPTH - 2) {
-            if fs::remove_dir(parent).is_err() {
-                break;
-            }
-        }
-        Ok(true)
     }
 }
 
@@ -395,7 +582,45 @@ mod tests {
             registry: Registry::Npm,
             path: path.into(),
             fetched_at: now_iso(),
+            last_used_at: None,
         }
+    }
+
+    /// A clean git checkout, so that removal finds no local work in it.
+    fn staged_git(cache: &Cache) -> Option<Staging> {
+        let staging = cache.stage().unwrap();
+        fs::create_dir_all(staging.path()).unwrap();
+        for args in [
+            &["init", "--quiet"][..],
+            &[
+                "commit",
+                "--quiet",
+                "--allow-empty",
+                "--no-gpg-sign",
+                "-m",
+                "x",
+            ],
+            &["update-ref", "refs/opensrc/source", "HEAD"],
+        ] {
+            let status = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .arg("-C")
+                .arg(staging.path())
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+        Some(staging)
+    }
+
+    fn insert_git(cache: &Cache, entry: PackageEntry) {
+        let staging = staged_git(cache);
+        cache.insert(SourceEntry::Package(entry), staging).unwrap();
+    }
+
+    fn after_days(days: i64) -> DateTime<Utc> {
+        Utc::now() + TimeDelta::days(days)
     }
 
     fn staged(cache: &Cache, content: &str) -> Option<Staging> {
@@ -472,16 +697,132 @@ mod tests {
     #[test]
     fn a_shared_checkout_outlives_one_of_its_packages() {
         let test = TestCache::new("shared");
-        insert(&test.cache, package("a", "1.0.0", CHECKOUT), "x");
-        insert(&test.cache, package("b", "2.0.0", CHECKOUT), "x");
+        insert_git(&test.cache, package("a", "1.0.0", CHECKOUT));
+        insert_git(&test.cache, package("b", "2.0.0", CHECKOUT));
 
-        let removed = test.cache.remove(|p| p.name == "a", |_| false).unwrap();
+        let removed = test
+            .cache
+            .remove(|p| p.name == "a", |_| false, false)
+            .unwrap();
         assert_eq!(removed.checkouts, Vec::<String>::new());
         assert!(test.cache.absolute(CHECKOUT).exists());
 
-        let removed = test.cache.remove(|p| p.name == "b", |_| false).unwrap();
+        let removed = test
+            .cache
+            .remove(|p| p.name == "b", |_| false, false)
+            .unwrap();
         assert_eq!(removed.checkouts, vec![CHECKOUT.to_string()]);
         assert!(!test.cache.absolute("repos").join("github.com").exists());
+    }
+
+    #[test]
+    fn unused_clones_are_removed_after_30_days() {
+        let test = TestCache::new("expiry");
+        insert_git(&test.cache, package("w", "1.0.0", CHECKOUT));
+
+        let removed = test.cache.remove_expired_at(after_days(29)).unwrap();
+        assert!(removed.names().is_empty());
+        assert!(test.cache.absolute(CHECKOUT).exists());
+
+        let removed = test.cache.remove_expired_at(after_days(31)).unwrap();
+        assert_eq!(removed.names(), ["w@1.0.0"]);
+        assert!(!test.cache.absolute(CHECKOUT).exists());
+        assert!(test.cache.index().unwrap().is_empty());
+    }
+
+    #[test]
+    fn each_request_restarts_the_timer() {
+        let test = TestCache::new("restart");
+        let mut old = package("w", "1.0.0", CHECKOUT);
+        old.fetched_at = "2020-01-01T00:00:00Z".into();
+        insert_git(&test.cache, old);
+
+        test.cache.mark_used(CHECKOUT).unwrap();
+        assert!(test.cache.remove_expired().unwrap().names().is_empty());
+        assert!(test.cache.absolute(CHECKOUT).exists());
+    }
+
+    #[test]
+    fn one_recently_used_package_keeps_a_shared_clone() {
+        let test = TestCache::new("shared-expiry");
+        let mut old = package("a", "1.0.0", CHECKOUT);
+        old.fetched_at = "2020-01-01T00:00:00Z".into();
+        insert_git(&test.cache, old);
+        insert_git(&test.cache, package("b", "1.0.0", CHECKOUT));
+
+        assert!(test.cache.remove_expired().unwrap().names().is_empty());
+        assert_eq!(test.cache.index().unwrap().packages.len(), 2);
+    }
+
+    #[test]
+    fn local_work_is_only_removed_by_force() {
+        let test = TestCache::new("local-work");
+        insert_git(&test.cache, package("w", "1.0.0", CHECKOUT));
+        let path = test.cache.absolute(CHECKOUT);
+        fs::write(path.join("notes"), "mine").unwrap();
+
+        let removed = test.cache.remove_expired_at(after_days(31)).unwrap();
+        assert!(removed.names().is_empty());
+        assert_eq!(removed.kept, vec![path.clone()]);
+
+        let removed = test.cache.remove(|_| true, |_| true, false).unwrap();
+        assert_eq!(removed.kept, vec![path.clone()]);
+        assert_eq!(test.cache.index().unwrap().packages.len(), 1);
+        assert!(path.join("notes").exists());
+
+        test.cache.remove(|_| true, |_| true, true).unwrap();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_clone_that_cannot_be_checked_is_not_removed() {
+        let test = TestCache::new("unchecked");
+        insert(&test.cache, package("w", "1.0.0", CHECKOUT), "no git data");
+        let removed = test.cache.remove_expired_at(after_days(31)).unwrap();
+        assert_eq!(removed.kept.len(), 1);
+        assert!(test.cache.absolute(CHECKOUT).exists());
+    }
+
+    #[test]
+    fn an_unreadable_date_never_expires() {
+        let test = TestCache::new("bad-date");
+        let mut entry = package("w", "1.0.0", CHECKOUT);
+        entry.fetched_at = "yesterday".into();
+        insert_git(&test.cache, entry);
+        let removed = test.cache.remove_expired_at(after_days(365)).unwrap();
+        assert!(removed.names().is_empty());
+    }
+
+    #[test]
+    fn a_clone_moved_out_is_forgotten_and_complete() {
+        let test = TestCache::new("move-out");
+        let inside = format!("{CHECKOUT}/packages/w");
+        insert(&test.cache, package("w", "1.0.0", &inside), "x");
+        insert(&test.cache, package("v", "1.0.0", CHECKOUT), "x");
+        let target = test.cache.absolute("kept");
+
+        let path = test.cache.absolute(&inside);
+        test.cache.move_out(&path, &target).unwrap();
+        assert!(target.join("file").exists());
+        assert!(!test.cache.absolute(CHECKOUT).exists());
+        assert!(test.cache.index().unwrap().is_empty());
+    }
+
+    #[test]
+    fn moving_out_never_replaces_or_reaches_outside() {
+        let test = TestCache::new("move-out-refused");
+        insert(&test.cache, package("w", "1.0.0", CHECKOUT), "x");
+        let taken = test.cache.absolute("taken");
+        fs::create_dir_all(&taken).unwrap();
+
+        let path = test.cache.absolute(CHECKOUT);
+        assert!(test.cache.move_out(&path, &taken).is_err());
+        assert!(path.exists());
+        assert_eq!(test.cache.index().unwrap().packages.len(), 1);
+        assert!(test
+            .cache
+            .move_out(&std::env::temp_dir(), &test.cache.absolute("x"))
+            .is_err());
     }
 
     #[test]

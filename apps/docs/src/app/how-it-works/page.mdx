@@ -75,6 +75,12 @@ Clones keep their Git data, so `git log`, `git fetch --deepen 100` and, on a bra
 
 The `OPENSRC_HOME` environment variable overrides the default cache location.
 
+## Automatic Cleanup
+
+A cached clone is removed after 30 days without a request. Each `opensrc fetch` or `opensrc path` for it restarts the 30 days. The cleanup runs along with `fetch`, `path`, `keep` and `list`, so there is no background job.
+
+Clones with edits, new files, local commits, stashes or linked worktrees are kept, as is anything Git cannot check. A clone shared by several packages stays while any of them is in use.
+
 ## Metadata
 
 `sources.json` tracks metadata for all cached sources:
@@ -87,7 +93,8 @@ The `OPENSRC_HOME` environment variable overrides the default cache location.
       "version": "3.25.76",
       "registry": "npm",
       "path": "repos/github.com/colinhacks/zod/50606616c0d291caf3210a7521da51271b918333",
-      "fetchedAt": "2025-01-15T10:30:00Z"
+      "fetchedAt": "2025-01-15T10:30:00Z",
+      "lastUsedAt": "2025-01-20T08:00:00Z"
     }
   ],
   "repos": [

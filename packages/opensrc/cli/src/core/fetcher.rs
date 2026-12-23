@@ -34,6 +34,14 @@ pub struct FetchOutcome {
     pub note: Option<String>,
 }
 
+/// A clone in the user's own directory.
+#[derive(Debug)]
+pub struct Kept {
+    pub path: PathBuf,
+    /// It was there already.
+    pub was_kept: bool,
+}
+
 /// Source at an exact revision.
 struct Checkout {
     /// Where its files are right now.
@@ -175,6 +183,7 @@ impl Fetcher {
                     registry: package.registry,
                     path: path.clone(),
                     fetched_at: now_iso(),
+                    last_used_at: None,
                 };
                 self.cache.insert(SourceEntry::Package(entry), staging)?;
                 (self.cache.absolute(&path), Origin::Fetched, None)
@@ -197,17 +206,28 @@ impl Fetcher {
         version: &str,
     ) -> Result<Option<FetchOutcome>> {
         let index = self.cache.index()?;
-        Ok(index
-            .package(registry, name, version)
-            .map(|entry| FetchOutcome {
-                path: self.cache.absolute(&entry.path),
-                name: entry.name.clone(),
-                version: entry.version.clone(),
-                source_label: registry.label().to_string(),
-                origin: Origin::Cached,
-                note: None,
-            })
-            .filter(|outcome| outcome.path.exists()))
+        let Some(entry) = index.package(registry, name, version) else {
+            return Ok(None);
+        };
+        Ok(self.use_cached(&entry.path).map(|path| FetchOutcome {
+            path,
+            name: entry.name.clone(),
+            version: entry.version.clone(),
+            source_label: registry.label().to_string(),
+            origin: Origin::Cached,
+            note: None,
+        }))
+    }
+
+    /// Restart the removal timer of a cached path. `None` if its files are
+    /// gone, in which case it has to be fetched again.
+    fn use_cached(&self, relative: &str) -> Option<PathBuf> {
+        // Reading must still work where the cache cannot be written, such as
+        // in an agent's sandbox.
+        if let Err(e) = self.cache.mark_used(relative) {
+            eprintln!("Warning: could not record that {relative} was used: {e}");
+        }
+        Some(self.cache.absolute(relative)).filter(|path| path.exists())
     }
 
     fn ensure_repo(&self, spec: &str) -> Result<FetchOutcome> {
@@ -255,6 +275,7 @@ impl Fetcher {
                     version: version.clone(),
                     path: relative,
                     fetched_at: now_iso(),
+                    last_used_at: None,
                 };
                 self.cache.insert(SourceEntry::Repo(entry), staging)?;
                 (path, Origin::Fetched, None)
@@ -290,17 +311,60 @@ impl Fetcher {
 
     fn cached_repo(&self, repo: &RepoSpec, version: &str) -> Result<Option<FetchOutcome>> {
         let index = self.cache.index()?;
-        Ok(index
-            .repo(&repo.display_name(), version)
-            .map(|entry| FetchOutcome {
-                path: self.cache.absolute(&entry.path),
-                name: entry.name.clone(),
-                version: entry.version.clone(),
-                source_label: repo.host.clone(),
-                origin: Origin::Cached,
-                note: None,
-            })
-            .filter(|outcome| outcome.path.exists()))
+        let Some(entry) = index.repo(&repo.display_name(), version) else {
+            return Ok(None);
+        };
+        Ok(self.use_cached(&entry.path).map(|path| FetchOutcome {
+            path,
+            name: entry.name.clone(),
+            version: entry.version.clone(),
+            source_label: repo.host.clone(),
+            origin: Origin::Cached,
+            note: None,
+        }))
+    }
+
+    /// Move a source into the user's own clones, fetching it if necessary, so
+    /// it is never removed automatically.
+    pub fn keep(&self, spec: &str, cwd: &str, name: Option<&str>) -> Result<Kept> {
+        let dir = self.local.dir().ok_or_else(|| {
+            Error::Other("There is no directory to keep clones in. Set OPENSRC_LOCAL_DIR.".into())
+        })?;
+        if !dir.is_dir() {
+            return Err(Error::Other(format!("{} does not exist", dir.display())));
+        }
+
+        let outcome = self.ensure(spec, cwd)?;
+        if outcome.origin == Origin::Local {
+            return Ok(Kept {
+                path: outcome.path,
+                was_kept: true,
+            });
+        }
+
+        let name = match name {
+            Some(name) => name.to_string(),
+            None => self.cache.repo_name(&outcome.path)?,
+        };
+        let mut parts = Path::new(&name).components();
+        if !matches!(
+            (parts.next(), parts.next()),
+            (Some(Component::Normal(_)), None)
+        ) {
+            return Err(Error::Other(format!("Invalid folder name: {name}")));
+        }
+        let path = dir.join(&name);
+        if path.exists() {
+            return Err(Error::Other(format!(
+                "{} already exists. Choose another folder with --name.",
+                path.display()
+            )));
+        }
+        self.cache.move_out(&outcome.path, &path)?;
+        Ok(Kept {
+            path,
+            was_kept: false,
+        })
     }
 
     /// Obtain the source of exactly this release: the commit the registry
@@ -568,6 +632,40 @@ mod tests {
         let outcome = get();
         assert_eq!(outcome.origin, Origin::Cached);
         assert!(outcome.note.unwrap().contains("not at the latest trunk"));
+    }
+
+    #[test]
+    fn a_kept_source_is_then_found_as_a_local_clone() {
+        let repo = TestRepo::new("keep");
+        repo.commit("file", "one");
+        fs::create_dir_all(repo.dir.join("local")).unwrap();
+        let fetcher = fetcher(&repo);
+        let spec = parse_repo_spec("acme/widget@trunk").unwrap();
+        fetcher.fetch_repo(&spec, &repo.url()).unwrap();
+
+        let kept = fetcher.keep("acme/widget@trunk", ".", None).unwrap();
+        assert_eq!(kept.path, repo.dir.join("local/widget"));
+        assert!(!kept.was_kept);
+        assert!(kept.path.join("file").exists());
+        assert!(fetcher.cache.index().unwrap().is_empty());
+    }
+
+    #[test]
+    fn keeping_never_replaces_a_folder_or_leaves_the_directory() {
+        let repo = TestRepo::new("keep-refused");
+        repo.commit("file", "one");
+        fs::create_dir_all(repo.dir.join("local/widget")).unwrap();
+        let fetcher = fetcher(&repo);
+        let spec = parse_repo_spec("acme/widget@trunk").unwrap();
+        let cached = fetcher.fetch_repo(&spec, &repo.url()).unwrap().path;
+
+        for name in [None, Some("../escape"), Some("/tmp/escape"), Some("")] {
+            let result = fetcher.keep("acme/widget@trunk", ".", name);
+            assert!(result.is_err(), "{name:?}");
+            assert!(cached.exists());
+        }
+        let kept = fetcher.keep("acme/widget@trunk", ".", Some("widget-2"));
+        assert_eq!(kept.unwrap().path, repo.dir.join("local/widget-2"));
     }
 
     #[test]

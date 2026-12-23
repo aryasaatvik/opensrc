@@ -29,6 +29,11 @@ impl LocalClones {
         Self { dir }
     }
 
+    /// Where the user keeps their clones.
+    pub fn dir(&self) -> Option<&Path> {
+        self.dir.as_deref()
+    }
+
     /// The clone whose `origin` is this repository. Of several, the one named
     /// after the repository wins, then the first by name.
     pub fn find(&self, display_name: &str) -> Option<PathBuf> {

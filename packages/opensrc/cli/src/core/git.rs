@@ -240,6 +240,14 @@ fn checkout_into(url: &str, revision: &Revision, target: &Path) -> Result<()> {
     run(fetch)?;
 
     match &revision.kind {
+        // Tags are recorded too, so has_local_work can tell what was fetched.
+        RevisionKind::Tag(_) => {
+            git_in(target, &["update-ref", PINNED_REF, &revision.commit])?;
+        }
+        RevisionKind::Branch(_) | RevisionKind::Commit => {}
+    }
+
+    match &revision.kind {
         RevisionKind::Branch(name) => {
             let upstream = format!("origin/{name}");
             git_in(
@@ -282,6 +290,35 @@ pub fn commits_ahead(checkout: &Path) -> Option<usize> {
         .trim()
         .parse()
         .ok()
+}
+
+/// Whether deleting this checkout could lose something that exists nowhere
+/// else: edits, new files, local commits, stashes or linked worktrees. Files
+/// ignored by the repository do not count.
+pub fn has_local_work(checkout: &Path) -> Result<bool> {
+    if checkout.join(".git/worktrees").exists() {
+        return Ok(true);
+    }
+    if !git_in(checkout, &["status", "--porcelain"])?.is_empty() {
+        return Ok(true);
+    }
+    if !git_in(checkout, &["for-each-ref", "refs/stash"])?.is_empty() {
+        return Ok(true);
+    }
+    let pinned = format!("--glob={PINNED_REF}*");
+    let local_commits = git_in(
+        checkout,
+        &[
+            "rev-list",
+            "--max-count=1",
+            "HEAD",
+            "--branches",
+            "--not",
+            "--remotes",
+            &pinned,
+        ],
+    )?;
+    Ok(!local_commits.is_empty())
 }
 
 /// Whether the tracked files are exactly those of the current commit.
@@ -457,6 +494,82 @@ mod tests {
         git_in(&target, &["fetch", "--quiet", "--unshallow"]).unwrap();
         assert_eq!(count().trim(), "3");
         assert_eq!(head(&target).unwrap(), pinned);
+    }
+
+    #[test]
+    fn local_work_is_recognised_in_every_kind_of_checkout() {
+        let repo = TestRepo::new("local-work");
+        let first = repo.commit("file", "one");
+        repo.git(&["tag", "v1"]);
+        repo.commit("file", "two");
+        let identity = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+
+        for git_ref in [None, Some("v1"), Some(first.as_str())] {
+            let target = repo.dir.join("clone");
+            let revision = resolve_ref(&repo.url(), git_ref).unwrap();
+            let fresh = || {
+                let _ = fs::remove_dir_all(&target);
+                checkout(&repo.url(), &revision, &target).unwrap();
+                assert!(!has_local_work(&target).unwrap(), "{git_ref:?}");
+            };
+            let git = |args: &[&str]| {
+                let args: Vec<&str> = identity.iter().chain(args).copied().collect();
+                git_in(&target, &args).unwrap();
+            };
+
+            fresh();
+            git(&["fetch", "--quiet", "--unshallow"]);
+            assert!(!has_local_work(&target).unwrap(), "{git_ref:?}");
+
+            fs::write(target.join("new"), "x").unwrap();
+            assert!(has_local_work(&target).unwrap());
+
+            fresh();
+            fs::write(target.join("file"), "edited").unwrap();
+            assert!(has_local_work(&target).unwrap());
+            git(&["stash", "--quiet"]);
+            assert!(has_local_work(&target).unwrap());
+
+            fresh();
+            fs::write(target.join("file"), "edited").unwrap();
+            git(&["commit", "--quiet", "--no-gpg-sign", "-am", "local"]);
+            assert!(has_local_work(&target).unwrap());
+
+            fresh();
+            let worktree = repo.dir.join("worktree");
+            git(&[
+                "worktree",
+                "add",
+                "--quiet",
+                "--detach",
+                worktree.to_str().unwrap(),
+            ]);
+            assert!(has_local_work(&target).unwrap());
+            fs::remove_dir_all(worktree).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_branch_that_was_updated_has_no_local_work() {
+        let repo = TestRepo::new("updated-no-work");
+        repo.commit("file", "one");
+        let target = repo.dir.join("clone");
+        let revision = resolve_ref(&repo.url(), None).unwrap();
+        checkout(&repo.url(), &revision, &target).unwrap();
+        repo.commit("file", "two");
+
+        git_in(&target, &["fetch", "--quiet"]).unwrap();
+        assert!(!has_local_work(&target).unwrap());
+        git_in(&target, &["pull", "--quiet", "--ff-only"]).unwrap();
+        assert!(!has_local_work(&target).unwrap());
+    }
+
+    #[test]
+    fn local_work_cannot_be_ruled_out_without_git_data() {
+        let repo = TestRepo::new("no-git-data");
+        let plain = repo.dir.join("plain");
+        fs::create_dir_all(&plain).unwrap();
+        assert!(has_local_work(&plain).is_err());
     }
 
     #[test]

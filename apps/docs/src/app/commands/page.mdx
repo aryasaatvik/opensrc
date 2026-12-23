@@ -56,6 +56,17 @@ opensrc list
 opensrc list --json
 ```
 
+## keep
+
+Move a clone into `~/Developer` (or `OPENSRC_LOCAL_DIR`), fetching it first if necessary, so it is never removed automatically.
+
+```bash
+opensrc keep vercel/next.js
+opensrc keep zod@4.0.0 --name zod-4
+```
+
+An existing folder is never replaced. Use `--name` to choose another one.
+
 ## remove
 
 Remove a specific package or repository from the cache:
@@ -87,3 +98,6 @@ opensrc clean --crates
 | `--npm` | Only clean npm packages |
 | `--pypi` | Only clean PyPI packages |
 | `--crates` | Only clean crates.io packages |
+| `--force` | Also remove clones that have local changes |
+
+`remove` takes `--force` too. Without it, both commands leave clones with local changes alone.

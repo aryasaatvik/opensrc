@@ -44,12 +44,26 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Move a clone into ~/Developer so it is never removed automatically
+    Keep {
+        /// Package or repo spec (e.g., owner/repo, zod)
+        source: String,
+        /// Folder name to use instead of the repository's name
+        #[arg(long)]
+        name: Option<String>,
+        /// Working directory for lockfile version resolution
+        #[arg(long)]
+        cwd: Option<String>,
+    },
     /// Remove cached source code for packages or repos
     #[command(alias = "rm")]
     Remove {
         /// Packages or repos to remove
         #[arg(required = true)]
         packages: Vec<String>,
+        /// Also remove clones that have local changes
+        #[arg(long)]
+        force: bool,
     },
     /// Remove all cached packages and/or repos
     Clean {
@@ -68,11 +82,25 @@ enum Commands {
         /// Only remove crates.io packages
         #[arg(long)]
         crates: bool,
+        /// Also remove clones that have local changes
+        #[arg(long)]
+        force: bool,
     },
 }
 
 fn main() {
     let cli = Cli::parse();
+
+    // Asking for a source restarts its timer, so clean up after the command.
+    // A listing should already leave out what is about to go.
+    let mut expire_after = false;
+    match &cli.command {
+        Some(Commands::Fetch { .. } | Commands::Path { .. } | Commands::Keep { .. }) => {
+            expire_after = true;
+        }
+        Some(Commands::List { .. }) => commands::remove_expired(),
+        _ => {}
+    }
 
     let result = match cli.command {
         Some(Commands::Fetch {
@@ -89,7 +117,11 @@ fn main() {
 
         Some(Commands::List { json }) => commands::list::run(json),
 
-        Some(Commands::Remove { packages }) => commands::remove::run(&packages),
+        Some(Commands::Keep { source, name, cwd }) => {
+            commands::keep::run(&source, cwd.as_deref(), name.as_deref())
+        }
+
+        Some(Commands::Remove { packages, force }) => commands::remove::run(&packages, force),
 
         Some(Commands::Clean {
             packages,
@@ -97,6 +129,7 @@ fn main() {
             npm,
             pypi,
             crates,
+            force,
         }) => {
             let registry = if npm {
                 Some(core::registries::Registry::Npm)
@@ -108,7 +141,7 @@ fn main() {
                 None
             };
 
-            commands::clean::run(packages || registry.is_some(), repos, registry)
+            commands::clean::run(packages || registry.is_some(), repos, registry, force)
         }
 
         None => {
@@ -116,6 +149,10 @@ fn main() {
             Ok(())
         }
     };
+
+    if expire_after {
+        commands::remove_expired();
+    }
 
     if let Err(e) = result {
         eprintln!("Error: {e}");

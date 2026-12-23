@@ -72,6 +72,12 @@ A cached branch is not updated automatically. For the default branch, `opensrc p
 
 Source is cached globally at `~/.opensrc/` (override with `OPENSRC_HOME`). Clones in `~/Developer` are looked up there directly and never appear in the cache (override with `OPENSRC_LOCAL_DIR`).
 
+Clones are removed after 30 days without a request. Asking for one again restarts the 30 days. Clones with local changes are never removed automatically, so leave no stray edits behind.
+
+When the user wants a clone for good, move it to `~/Developer` with `opensrc keep owner/repo`. Only do this when they ask.
+
+`remove` and `clean` skip clones with local changes. Don't add `--force` unless the user agrees to lose those changes.
+
 ```bash
 opensrc list                     # show all cached sources
 opensrc list --json              # JSON output

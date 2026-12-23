@@ -1,4 +1,4 @@
-use crate::core::cache::Cache;
+use crate::core::cache::{expires_at, Cache};
 use crate::core::error::Result;
 use crate::core::registries::Registry;
 
@@ -47,6 +47,7 @@ pub fn run(json: bool) -> Result<()> {
             println!("  {}@{}", pkg.name, pkg.version);
             println!("    Path: {}", cache.absolute(&pkg.path).display());
             println!("    Fetched: {date}");
+            print_expiry(&pkg.fetched_at, pkg.last_used_at.as_deref());
             println!();
         }
     }
@@ -62,6 +63,7 @@ pub fn run(json: bool) -> Result<()> {
             println!("  {}@{}", repo.name, repo.version);
             println!("    Path: {}", cache.absolute(&repo.path).display());
             println!("    Fetched: {date}");
+            print_expiry(&repo.fetched_at, repo.last_used_at.as_deref());
             println!();
         }
     }
@@ -95,6 +97,18 @@ pub fn run(json: bool) -> Result<()> {
     println!("Total: {}", parts.join(", "));
 
     Ok(())
+}
+
+fn print_expiry(fetched_at: &str, last_used_at: Option<&str>) {
+    let Some(expires) = expires_at(fetched_at, last_used_at) else {
+        return;
+    };
+    // Whatever is past its date and still here was left alone for a reason.
+    if expires < chrono::Utc::now() {
+        println!("    Expired: kept, because it may hold local changes");
+    } else {
+        println!("    Expires: {} if unused", expires.format("%b %d, %Y"));
+    }
 }
 
 fn format_date(iso: &str) -> String {

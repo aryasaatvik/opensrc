@@ -68,6 +68,21 @@ opensrc list          # human-readable
 opensrc list --json   # JSON output
 ```
 
+### Automatic cleanup
+
+A cached clone is removed after 30 days without a request. Every `opensrc fetch` or `opensrc path` for it restarts the 30 days, and `opensrc list` shows the date.
+
+The cleanup runs along with `fetch`, `path`, `keep` and `list`. There is no background job. It only touches the cache, and it leaves alone any clone with edits, new files, local commits, stashes or linked worktrees. Files ignored by the repository don't count.
+
+### Keep a clone
+
+```bash
+opensrc keep vercel/next.js              # moves it to ~/Developer/next.js
+opensrc keep zod@4.0.0 --name zod-4      # with another folder name
+```
+
+A kept clone is an ordinary clone in your own directory. `opensrc` still finds it there but never removes it. Keep `owner/repo` to get a branch you can update. A package version stays on the commit it was released from.
+
 ### Remove cached sources
 
 ```bash
@@ -76,6 +91,8 @@ opensrc remove zod@3.22.0   # just this one
 opensrc remove vercel/next.js
 opensrc rm pypi:requests
 ```
+
+`remove` and `clean` also leave clones with local changes alone unless you pass `--force`.
 
 ### Clean cache
 
