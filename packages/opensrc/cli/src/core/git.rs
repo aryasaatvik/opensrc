@@ -294,12 +294,26 @@ pub fn commits_ahead(checkout: &Path) -> Option<usize> {
 
 /// Whether deleting this checkout could lose something that exists nowhere
 /// else: edits, new files, local commits, stashes or linked worktrees. Files
-/// ignored by the repository do not count.
+/// ignored by the repository do not count. Files only the user's own git
+/// settings hide do, since those can be notes rather than build output.
 pub fn has_local_work(checkout: &Path) -> Result<bool> {
     if checkout.join(".git/worktrees").exists() {
         return Ok(true);
     }
-    if !git_in(checkout, &["status", "--porcelain"])?.is_empty() {
+    let changes = git_in(
+        checkout,
+        &[
+            "-c",
+            "core.excludesFile=",
+            "status",
+            "--porcelain",
+            "--untracked-files=normal",
+            "--",
+            ".",
+            ":(exclude,glob)**/.DS_Store",
+        ],
+    )?;
+    if !changes.is_empty() {
         return Ok(true);
     }
     if !git_in(checkout, &["for-each-ref", "refs/stash"])?.is_empty() {
@@ -523,6 +537,17 @@ mod tests {
 
             fs::write(target.join("new"), "x").unwrap();
             assert!(has_local_work(&target).unwrap());
+
+            // Hidden by the user's own settings, but still their files.
+            let ignore = repo.dir.join("global-ignore");
+            fs::write(&ignore, "new\n").unwrap();
+            git(&["config", "core.excludesFile", ignore.to_str().unwrap()]);
+            git(&["config", "status.showUntrackedFiles", "no"]);
+            assert!(has_local_work(&target).unwrap());
+
+            fresh();
+            fs::write(target.join(".DS_Store"), "x").unwrap();
+            assert!(!has_local_work(&target).unwrap());
 
             fresh();
             fs::write(target.join("file"), "edited").unwrap();

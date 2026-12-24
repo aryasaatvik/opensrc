@@ -9,10 +9,12 @@
 
 Give coding agents access to any package's source code.
 
+> This is a hard fork of [vercel-labs/opensrc](https://github.com/vercel-labs/opensrc). The npm package `opensrc` is the original, so install this one from source.
+
 ## Quick Start
 
 ```bash
-npm install -g opensrc
+cargo install --path packages/opensrc/cli
 ```
 
 ```bash

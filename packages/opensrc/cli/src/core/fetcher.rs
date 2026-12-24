@@ -186,7 +186,9 @@ impl Fetcher {
                     last_used_at: None,
                 };
                 self.cache.insert(SourceEntry::Package(entry), staging)?;
-                (self.cache.absolute(&path), Origin::Fetched, None)
+                let path = self.cache.absolute(&path);
+                let note = self.cache.drift(&path);
+                (path, Origin::Fetched, note)
             }
         };
         Ok(FetchOutcome {
@@ -210,12 +212,12 @@ impl Fetcher {
             return Ok(None);
         };
         Ok(self.use_cached(&entry.path).map(|path| FetchOutcome {
+            note: self.cache.drift(&path),
             path,
             name: entry.name.clone(),
             version: entry.version.clone(),
             source_label: registry.label().to_string(),
             origin: Origin::Cached,
-            note: None,
         }))
     }
 
@@ -251,7 +253,8 @@ impl Fetcher {
             RevisionKind::Commit => revision.commit.clone(),
         };
         if let Some(mut outcome) = self.cached_repo(repo, &version)? {
-            if git::head(&outcome.path).is_ok_and(|head| head != revision.commit) {
+            let behind = git::head(&outcome.path).is_ok_and(|head| head != revision.commit);
+            if outcome.note.is_none() && behind {
                 outcome.note = Some(format!(
                     "This copy of {name} is not at the latest {version}. To update it: \
                      git -C {} pull --ff-only",
@@ -278,7 +281,8 @@ impl Fetcher {
                     last_used_at: None,
                 };
                 self.cache.insert(SourceEntry::Repo(entry), staging)?;
-                (path, Origin::Fetched, None)
+                let note = self.cache.drift(&path);
+                (path, Origin::Fetched, note)
             }
         };
         Ok(FetchOutcome {
@@ -315,12 +319,12 @@ impl Fetcher {
             return Ok(None);
         };
         Ok(self.use_cached(&entry.path).map(|path| FetchOutcome {
+            note: self.cache.drift(&path),
             path,
             name: entry.name.clone(),
             version: entry.version.clone(),
             source_label: repo.host.clone(),
             origin: Origin::Cached,
-            note: None,
         }))
     }
 
@@ -632,6 +636,41 @@ mod tests {
         let outcome = get();
         assert_eq!(outcome.origin, Origin::Cached);
         assert!(outcome.note.unwrap().contains("not at the latest trunk"));
+    }
+
+    #[test]
+    fn a_cached_copy_that_was_changed_says_so() {
+        let repo = TestRepo::new("drift");
+        let first = repo.commit("file", "one");
+        repo.commit("file", "two");
+        let fetcher = fetcher(&repo);
+        for (spec, detach) in [
+            ("acme/widget@trunk", true),
+            (&format!("acme/widget@{first}"), false),
+        ] {
+            let spec = parse_repo_spec(spec).unwrap();
+            let outcome = fetcher.fetch_repo(&spec, &repo.url()).unwrap();
+            assert_eq!(outcome.note, None);
+            let git = |args: &[&str]| {
+                let status = std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(&outcome.path)
+                    .args(args)
+                    .status();
+                assert!(status.unwrap().success());
+            };
+            let note = || fetcher.fetch_repo(&spec, &repo.url()).unwrap().note;
+
+            fs::write(outcome.path.join("file"), "edited").unwrap();
+            assert!(note().unwrap().contains("local changes"));
+            git(&["checkout", "--quiet", "--", "file"]);
+            assert_eq!(note(), None);
+
+            if detach {
+                git(&["checkout", "--quiet", "--detach"]);
+                assert!(note().unwrap().contains("switched away"));
+            }
+        }
     }
 
     #[test]

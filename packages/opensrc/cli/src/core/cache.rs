@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use super::error::{Error, Result};
 use super::git::{self, Revision, RevisionKind};
-use super::registries::Registry;
+use super::registries::{is_commit_hash, Registry};
 
 static RE_URL_REPO: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(r"^(?:https?|ssh|git)://(?:[^/@]+@)?([^/]+)/([^/]+)/([^/#?]+)").unwrap()
@@ -201,7 +201,7 @@ fn checkout_of(path: &str) -> Option<String> {
 /// checkout and packages that merely share a version number never do.
 pub fn checkout_path(display_name: &str, revision: &Revision) -> Result<String> {
     let key = match &revision.kind {
-        RevisionKind::Branch(name) => name.replace('%', "%25").replace('/', "%2F"),
+        RevisionKind::Branch(name) => branch_key(name),
         RevisionKind::Tag(_) | RevisionKind::Commit => revision.commit.clone(),
     };
     let path = format!("{REPOS_DIR}/{display_name}/{key}");
@@ -209,6 +209,11 @@ pub fn checkout_path(display_name: &str, revision: &Revision) -> Result<String> 
         Some(checkout) if checkout == path => Ok(path),
         _ => Err(Error::InvalidRepoSpec(display_name.to_string())),
     }
+}
+
+/// A branch name as a single directory name.
+fn branch_key(name: &str) -> String {
+    name.replace('%', "%25").replace('/', "%2F")
 }
 
 /// Extract host/owner/repo from a git URL.
@@ -472,6 +477,27 @@ impl Cache {
             .and_then(Path::to_str)
             .and_then(checkout_of)
             .ok_or_else(|| Error::Other(format!("{} is not in the cache", path.display())))
+    }
+
+    /// How the checkout containing `path` differs from what it was fetched as.
+    /// It is an ordinary clone, so whoever reads it can also change it.
+    pub fn drift(&self, path: &Path) -> Option<String> {
+        let checkout = self.checkout_containing(path).ok()?;
+        let root = self.absolute(&checkout);
+        let key = checkout.rsplit('/').next()?;
+        let on_revision = if is_commit_hash(key) {
+            git::head(&root).ok()? == key
+        } else {
+            git::current_branch(&root).is_some_and(|branch| branch_key(&branch) == key)
+        };
+        if !on_revision {
+            return Some(format!(
+                "This cached copy has been switched away from {key}: {}",
+                root.display()
+            ));
+        }
+        (!git::is_unmodified(&root))
+            .then(|| format!("This cached copy has local changes: {}", root.display()))
     }
 
     /// The name of the repository a cached path belongs to.

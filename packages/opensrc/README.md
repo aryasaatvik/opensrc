@@ -4,11 +4,11 @@ Give coding agents access to any package's source code. Resolves packages from r
 
 ## Install
 
-```bash
-npm install -g opensrc
-```
+> This is a hard fork of [vercel-labs/opensrc](https://github.com/vercel-labs/opensrc). The npm package `opensrc` is the original, so install this one from source.
 
-Installing globally gives you the native Rust binary directly — no Node.js overhead on each run.
+```bash
+cargo install --path packages/opensrc/cli
+```
 
 ## Usage
 
